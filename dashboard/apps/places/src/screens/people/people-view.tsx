@@ -35,10 +35,14 @@ import {
     ContextMenuContent,
     ContextMenuTrigger,
     ContextMenuSeparator,
-    ConfirmDeleteDialog
+    ConfirmDeleteDialog,
+    shortcutPressed,
+    ShortcutHint
 } from "@polaris/ui";
 import { hostUi } from "@polaris/app-host/client";
 import { usePlacesT } from "../use-places-t";
+
+const { useChooseFiles } = hostUi.filePicker;
 
 const { runAction } = hostUi.runAction;
 
@@ -50,7 +54,7 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
     const [uploading, setUploading] = useState<string | null>(null);
     const [removing, setRemoving] = useState<PersonView | null>(null);
     const [error, setError] = useState<string | null>(null);
-    const fileInput = useRef<HTMLInputElement | null>(null);
+    const [chooseFiles, chooser] = useChooseFiles();
     const uploadFor = useRef<string | null>(null);
     // The row the keyboard is on, and the one being renamed in place.
     const [focused, setFocused] = useState<string | null>(null);
@@ -83,7 +87,11 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
 
     const pickPhoto = (person: PersonView) => {
         uploadFor.current = person.id;
-        fileInput.current?.click();
+        void chooseFiles({ accept: FACE_IMAGE_TYPES.join(","), onFailed: setError }).then(
+            (files) => {
+                if (files[0]) void upload(files[0]);
+            }
+        );
     };
 
     const upload = async (file: File) => {
@@ -153,10 +161,10 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
         const list = people ?? [];
         const index = list.findIndex((person) => person.id === focused);
         const current = list[index];
-        if (event.key === "F2" && current && canManage) {
+        if (shortcutPressed(event, "general.rename") && current && canManage) {
             event.preventDefault();
             startRename(current);
-        } else if (event.key === "Delete" && current && canManage) {
+        } else if (shortcutPressed(event, "general.delete") && current && canManage) {
             event.preventDefault();
             setRemoving(current);
         } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -235,7 +243,9 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                             <Input
                                                 ref={nameField}
                                                 value={draft}
-                                                aria-label={t("people.nameFor", { name: person.name })}
+                                                aria-label={t("people.nameFor", {
+                                                    name: person.name
+                                                })}
                                                 className="h-7 text-[0.8125rem]"
                                                 onChange={(event) => setDraft(event.target.value)}
                                                 onBlur={() => commitRename(person)}
@@ -265,10 +275,7 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                     </div>
                                     <div className="flex shrink-0 items-center gap-2">
                                         {person.faces > 0 && person.faces < 3 ? (
-                                            <Badge
-                                                variant="warning"
-                                                title={t("people.fewHint")}
-                                            >
+                                            <Badge variant="warning" title={t("people.fewHint")}>
                                                 {t("people.addMore")}
                                             </Badge>
                                         ) : null}
@@ -276,7 +283,9 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                             {t("people.tellMe")}
                                             <Switch
                                                 checked={person.notify}
-                                                aria-label={t("people.reportWhen", { name: person.name })}
+                                                aria-label={t("people.reportWhen", {
+                                                    name: person.name
+                                                })}
                                                 onChange={(value) => {
                                                     setPeople((current) =>
                                                         (current ?? []).map((item) =>
@@ -297,7 +306,9 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                                 <Button
                                                     variant="ghost"
                                                     size="icon"
-                                                    aria-label={t("people.addPhotoOf", { name: person.name })}
+                                                    aria-label={t("people.addPhotoOf", {
+                                                        name: person.name
+                                                    })}
                                                     title={t("people.addPhoto")}
                                                     disabled={!ready || uploading === person.id}
                                                     onClick={() => pickPhoto(person)}
@@ -311,7 +322,9 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                                 <Button
                                                     variant="ghost"
                                                     size="icon"
-                                                    aria-label={t("people.forgetName", { name: person.name })}
+                                                    aria-label={t("people.forgetName", {
+                                                        name: person.name
+                                                    })}
                                                     title={t("people.forget")}
                                                     onClick={() => setRemoving(person)}
                                                 >
@@ -329,6 +342,7 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                         <ContextMenuItem onSelect={() => startRename(person)}>
                                             <Pencil className="size-4 shrink-0" />
                                             {t("people.rename")}
+                                            <ShortcutHint id="general.rename" />
                                         </ContextMenuItem>
                                         <ContextMenuItem
                                             disabled={!ready}
@@ -344,6 +358,7 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                                         >
                                             <Trash2 className="size-4 shrink-0" />
                                             {t("people.forget")}
+                                            <ShortcutHint id="general.delete" />
                                         </ContextMenuItem>
                                     </>
                                 ) : (
@@ -365,17 +380,7 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                 />
             ) : null}
 
-            <input
-                ref={fileInput}
-                type="file"
-                accept={FACE_IMAGE_TYPES.join(",")}
-                className="hidden"
-                onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = "";
-                    if (file) void upload(file);
-                }}
-            />
+            {chooser}
 
             {removing ? (
                 <ConfirmDeleteDialog
@@ -386,7 +391,9 @@ export function PeopleView({ canManage }: { canManage: boolean }) {
                     title={t("people.forgetTitle")}
                     question={t.rich("people.forgetQuestion", {
                         name: removing.name,
-                        em: (chunks) => <span className="font-medium text-foreground">{chunks}</span>
+                        em: (chunks) => (
+                            <span className="font-medium text-foreground">{chunks}</span>
+                        )
                     })}
                     requireTyping={false}
                     description={t("people.forgetBody")}

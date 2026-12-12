@@ -1,11 +1,21 @@
+import { auth } from "@/lib/auth";
+import { prisma } from "@polaris/db";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { hasAnyUser } from "@polaris/auth";
 import { resolveSession } from "@/lib/session";
 import { CONNECTION_PROVIDERS } from "@polaris/core";
+import { MAX_DEVICE_ACCOUNTS, deviceAccountRoom, listDeviceAccounts } from "@polaris/auth";
 import { safeRedirect } from "./post-login-target";
 import { LoginForm, type SignInProvider } from "./login-form";
+import { passwordLockEnabled, sealedChatServed } from "@/lib/chat/e2ee/flag";
 import { connectionSignInOffered } from "@/lib/connections/oauth";
 import { pendingTwoFactorUserId } from "@/lib/two-factor-challenge";
+import { requestPhoneCountry } from "@/lib/phone-country";
+import type { SignedInHere } from "./signed-in-match";
+import type { DeviceAccount } from "@polaris/auth";
+import { stemmedHeaders } from "@/lib/host-cookies";
+import { endedAccounts, presentedDigests, type EndedAccount } from "@/lib/ended-sessions";
 
 export const dynamic = "force-dynamic";
 
@@ -22,11 +32,66 @@ export const dynamic = "force-dynamic";
  */
 async function signInProviders(): Promise<SignInProvider[]> {
     const offered = await Promise.all(
-        CONNECTION_PROVIDERS.map(async (provider): Promise<SignInProvider | null> =>
-            (await connectionSignInOffered(provider.slug)) ? { slug: provider.slug, name: provider.name } : null
+        CONNECTION_PROVIDERS.map(
+            async (provider): Promise<SignInProvider | null> =>
+                (await connectionSignInOffered(provider.slug))
+                    ? { slug: provider.slug, name: provider.name }
+                    : null
         )
     );
     return offered.filter((provider): provider is SignInProvider => provider !== null);
+}
+
+/**
+ * The accounts this browser holds, with what a typed identifier can name each
+ * by. Their verified phone numbers are read here, for these accounts only - the
+ * ones whose sessions the browser already carries - so nothing on the page says
+ * anything about an account it is not signed in to.
+ */
+async function signedInHere(accounts: readonly DeviceAccount[]): Promise<SignedInHere[]> {
+    if (accounts.length === 0) return [];
+    const phones = await prisma.userPhone
+        .findMany({
+            where: { userId: { in: accounts.map((account) => account.userId) }, verifiedAt: { not: null } },
+            select: { userId: true, phone: true, primary: true },
+            orderBy: [{ primary: "desc" }, { createdAt: "asc" }],
+            take: accounts.length * 10
+        })
+        .catch(() => []);
+    const phonesOf = new Map<string, string[]>();
+    for (const row of phones) phonesOf.set(row.userId, [...(phonesOf.get(row.userId) ?? []), row.phone]);
+    return accounts.map((account) => ({
+        id: account.sessionId,
+        userId: account.userId,
+        name: account.name,
+        email: account.email,
+        image: null,
+        active: account.active,
+        username: account.username,
+        phone: phonesOf.get(account.userId)?.[0] ?? null,
+        phones: phonesOf.get(account.userId) ?? []
+    }));
+}
+
+/**
+ * The accounts Polaris signed out of this browser, and why. The request that
+ * ended a session is often one whose redirect never reaches the address bar, so
+ * the reason is looked up by the dead session's token, which the browser still
+ * presents (lib/ended-sessions). Never fails the page: without it the screen is
+ * only missing an explanation.
+ */
+async function signedOutHere(onDevice: readonly DeviceAccount[]): Promise<EndedAccount[]> {
+    try {
+        const sessionCookie = (await auth.$context).authCookies.sessionToken.name;
+        const presented = presentedDigests(stemmedHeaders(await headers()).get("cookie"), sessionCookie);
+        return await endedAccounts(
+            presented,
+            onDevice.map((account) => account.userId)
+        );
+    } catch (error) {
+        console.error("polaris: could not read why this browser was signed out:", error);
+        return [];
+    }
 }
 
 export default async function LoginPage({
@@ -51,17 +116,58 @@ export default async function LoginPage({
     // Checked after the challenge above, which is the more specific state: a
     // session plus a live challenge is somebody deliberately signing in as
     // somebody else, and that belongs at the challenge.
+    //
+    // Unless they asked to add another account: then this screen is exactly
+    // what they came for, and the account they are signed in to stays signed in.
     const params = await searchParams;
+    const adding = params.add === "1";
     const session = await resolveSession().catch(() => null);
-    if (session) {
+    if (session && !adding) {
         redirect(safeRedirect(typeof params.redirect === "string" ? params.redirect : null));
     }
     // Where to get an account from is only worth saying while there is no way in
     // at all. Once the instance has its first account the answer is "ask whoever
     // runs it", and the setup command has stopped working anyway.
-    const [awaitingSetup, providers] = await Promise.all([
+    const [awaitingSetup, providers, onDevice] = await Promise.all([
         hasAnyUser().then((exists) => !exists),
-        signInProviders()
+        signInProviders(),
+        listDeviceAccounts(auth, new Headers(await headers())).catch(() => [])
     ]);
-    return <LoginForm awaitingSetup={awaitingSetup} providers={providers} />;
+    const add = session
+        ? {
+              name: session.name,
+              back: safeRedirect(typeof params.back === "string" ? params.back : null),
+              full: deviceAccountRoom(onDevice.length) === 0,
+              max: MAX_DEVICE_ACCOUNTS
+          }
+        : null;
+    const [signedIn, phoneCountry, ended] = await Promise.all([
+        signedInHere(onDevice),
+        requestPhoneCountry().catch(() => null),
+        session ? ([] as EndedAccount[]) : signedOutHere(onDevice)
+    ]);
+    // The accounts still signed in here, offered when none of them is active.
+    const chooser = session
+        ? []
+        : onDevice.map((account) => ({
+              id: account.sessionId,
+              userId: account.userId,
+              name: account.name,
+              email: account.email,
+              image: null,
+              active: false
+          }));
+    return (
+        <LoginForm
+            awaitingSetup={awaitingSetup}
+            providers={providers}
+            add={add}
+            chooser={chooser}
+            ended={ended}
+            signedIn={signedIn}
+            phoneCountry={phoneCountry}
+            opaqueSignIn={passwordLockEnabled()}
+            chatKeys={(await sealedChatServed())}
+        />
+    );
 }

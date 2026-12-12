@@ -6,10 +6,10 @@
  * opinion about the session's state.
  */
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ShieldQuestion } from "lucide-react";
-import { Card, CardBody, CardHeader, CardTitle, PolarisMark } from "@polaris/ui";
+import { Card, CardBody, CardHeader, CardTitle, PolarisMark, pollWhileVisible } from "@polaris/ui";
 import { RelativeTime } from "@/components/relative-time";
 import { signOut } from "@/lib/auth-client";
 import { useTranslations } from "@/components/i18n/i18n-provider";
@@ -20,20 +20,20 @@ const POLL_MS = 5000;
 export function PendingView({ requestedAt }: { requestedAt: string }) {
     const router = useRouter();
     const t = useTranslations("auth");
+    const [error, setError] = useState<string | null>(null);
 
     useEffect(() => {
-        const timer = window.setInterval(() => router.refresh(), POLL_MS);
-        return () => window.clearInterval(timer);
+        return pollWhileVisible(() => router.refresh(), POLL_MS);
     }, [router]);
 
     async function onCancel() {
-        await signOut();
-        router.push("/oauth/login");
-        router.refresh();
+        setError(null);
+        const refused = await signOut();
+        if (refused) setError(refused);
     }
 
     return (
-        <main className="grid min-h-dvh place-items-center p-4">
+        <main className="grid min-h-dvh grid-cols-[minmax(0,1fr)] place-items-center safe-p-4">
             <Card className="w-full max-w-sm">
                 <CardHeader className="items-center">
                     <PolarisMark className="mb-1" />
@@ -54,6 +54,7 @@ export function PendingView({ requestedAt }: { requestedAt: string }) {
                     >
                         {t("pending.cancel")}
                     </button>
+                    {error ? <p className="text-sm text-danger">{error}</p> : null}
                 </CardBody>
             </Card>
         </main>

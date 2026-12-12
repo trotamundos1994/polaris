@@ -1605,7 +1605,10 @@ describe("a horde defense", () => {
         );
         expect(lines.at(-1)).toBe("tag @e[tag=pe_wnew] remove pe_wnew");
         // Every mount is the event's, and goes with the rest at the end.
-        expect(waves.wavesCleanup("classic")[0]).toBe("kill @e[tag=pe_mob]");
+        expect(waves.wavesCleanup("classic").slice(0, 2)).toEqual([
+            "execute as @e[tag=pe_mob] at @s run tp @s ~ -1000 ~",
+            "kill @e[tag=pe_mob]"
+        ]);
     });
 
     it("grows with the defenders at the point: more monsters, more health, harder hits, capped", () => {
@@ -1738,7 +1741,10 @@ describe("a horde defense", () => {
             return match ? [match[1] as string] : [];
         });
         const cleanup = waves.wavesCleanup("mixed");
-        expect(cleanup[0]).toBe("kill @e[tag=pe_mob]");
+        expect(cleanup.slice(0, 2)).toEqual([
+            "execute as @e[tag=pe_mob] at @s run tp @s ~ -1000 ~",
+            "kill @e[tag=pe_mob]"
+        ]);
         for (const objective of made)
             expect(cleanup).toContain(`scoreboard objectives remove ${objective}`);
         expect(
@@ -1811,6 +1817,106 @@ describe("a meteor shower", () => {
                     .map((cell) => `${cell.x} ${cell.y} ${cell.z}`)
             ).size
         ).toBe(12);
+    });
+
+    it("puts a heart in the middle of the heap, of something rarer than its ore", () => {
+        const cells = meteors.meteorCells(point, 6, "precious", always, "ancient_debris");
+        expect(cells[0]).toEqual({ x: 120, y: 64, z: -40, block: "minecraft:ancient_debris" });
+        expect(cells.slice(1).every((cell) => cell.block === "minecraft:gold_ore")).toBe(true);
+        for (const ores of catalog.METEOR_ORES)
+            expect(meteors.ORE_MIX[ores].map(([id]) => id)).not.toContain(meteors.HEART[ores]);
+        // Ancient debris only where the server has it; diamond ore anywhere.
+        expect(meteors.heartOf("precious", false)).toBeNull();
+        expect(meteors.heartOf("precious", true)).toBe("ancient_debris");
+        expect(meteors.heartOf("common", false)).toBe("diamond_ore");
+    });
+
+    it("gives only the last meteor of a shower a heart", () => {
+        const hearts = Array.from({ length: 10 }, (_, landing) =>
+            meteors.heartAt("precious", true, landing, 10)
+        );
+        expect(hearts.filter(Boolean)).toEqual(["ancient_debris"]);
+        expect(hearts[9]).toBe("ancient_debris");
+        expect(meteors.heartAt("precious", false, 9, 10)).toBeNull();
+        expect(meteors.heartAt("common", false, 0, 1)).toBe("diamond_ore");
+    });
+
+    it("rims the heap on the ground beside it, never on it, and stacks rim only on rim", () => {
+        const heap = meteors.meteorCells(point, 12, "common", Math.random);
+        for (let run = 0; run < 200; run += 1) {
+            const crust = meteors.crustCells(point, heap, Math.random);
+            const at = (cell: { x: number; y: number; z: number }) =>
+                `${cell.x} ${cell.y} ${cell.z}`;
+            const ore = new Set(heap.map(at));
+            const low = crust.filter((cell) => cell.y === point.y);
+            for (const cell of crust) {
+                expect(ore.has(at(cell))).toBe(false);
+                expect(meteors.CRUST_MIX.map(([id]) => `minecraft:${id}`)).toContain(cell.block);
+                expect(cell.y === point.y || cell.y === point.y + 1).toBe(true);
+                if (cell.y > point.y)
+                    expect(low.some((under) => under.x === cell.x && under.z === cell.z)).toBe(
+                        true
+                    );
+                else
+                    expect(
+                        heap.some(
+                            (one) =>
+                                one.y === point.y &&
+                                Math.max(Math.abs(one.x - cell.x), Math.abs(one.z - cell.z)) === 1
+                        )
+                    ).toBe(true);
+            }
+            expect(new Set(crust.map(at)).size).toBe(crust.length);
+        }
+        expect(meteors.groundTest(point)).toBe(
+            "execute in minecraft:overworld if block 120 63 -40 minecraft:air"
+        );
+    });
+
+    it("draws a line of light towards a meteor that only its player sees", () => {
+        const lines = meteors.trail("Ana", { x: 100.5, y: 64, z: -39.5 }, point);
+        expect(lines).toEqual([
+            "execute in minecraft:overworld run particle minecraft:end_rod 102.50 65.20 -39.50 0 0 0 0 1 force Ana",
+            "execute in minecraft:overworld run particle minecraft:end_rod 104.50 65.20 -39.50 0 0 0 0 1 force Ana",
+            "execute in minecraft:overworld run particle minecraft:end_rod 106.50 65.20 -39.50 0 0 0 0 1 force Ana",
+            "execute in minecraft:overworld run particle minecraft:end_rod 108.50 65.20 -39.50 0 0 0 0 1 force Ana"
+        ]);
+        // Never past the meteor, and nothing once standing on it.
+        expect(meteors.trail("Ana", { x: 117.5, y: 64, z: -39.5 }, point)).toHaveLength(1);
+        expect(meteors.trail("Ana", { x: 120.5, y: 64, z: -39.5 }, point)).toEqual([]);
+    });
+
+    it("counts a heart mined near a meteor as five blocks, and one placed as five off", () => {
+        const plain = meteors.meteorTick([point], "precious");
+        expect(plain.some((line) => line.includes("pe_mh"))).toBe(false);
+        const lines = meteors.meteorTick([point], "precious", "ancient_debris");
+        expect(
+            lines.filter(
+                (line) =>
+                    line === "execute as @a run scoreboard players operation @s pe_mraw += @s pe_mh"
+            )
+        ).toHaveLength(meteors.HEART_POINTS);
+        expect(
+            lines.filter(
+                (line) =>
+                    line ===
+                    "execute as @a run scoreboard players operation @s pe_mused += @s pe_mhu"
+            )
+        ).toHaveLength(meteors.HEART_POINTS);
+        // Added before the meteors take it, emptied after.
+        const added = lines.lastIndexOf(
+            "execute as @a run scoreboard players operation @s pe_mraw += @s pe_mh"
+        );
+        expect(added).toBeLessThan(
+            lines.findIndex((line) => line.includes("pe_mtot += @s pe_mraw"))
+        );
+        expect(lines).toContain("scoreboard players set @a pe_mh 0");
+        expect(meteors.meteorSetup("precious")).toContain(
+            "scoreboard objectives add pe_mh minecraft.mined:minecraft.ancient_debris"
+        );
+        expect(meteors.meteorSetup("precious", null).some((line) => line.includes("pe_mh"))).toBe(
+            false
+        );
     });
 
     it("only ever fills air, and only takes back its own ore", () => {
@@ -1897,13 +2003,15 @@ describe("a meteor shower", () => {
                     blocks: [
                         { x: 120, y: 64, z: -40, block: "minecraft:iron_ore" },
                         { x: 121, y: 64, z: -40, block: "minecraft:iron_ore run kill @a" }
-                    ]
+                    ],
+                    crust: [{ x: 122, y: 64, z: -40, block: "minecraft:blackstone" }]
                 }
             ],
             "common"
         );
         expect(cleanup.filter((line) => line.includes("setblock"))).toEqual([
-            "execute in minecraft:overworld if block 120 64 -40 minecraft:iron_ore run setblock 120 64 -40 minecraft:air"
+            "execute in minecraft:overworld if block 120 64 -40 minecraft:iron_ore run setblock 120 64 -40 minecraft:air",
+            "execute in minecraft:overworld if block 122 64 -40 minecraft:blackstone run setblock 122 64 -40 minecraft:air"
         ]);
         for (const objective of made)
             expect(cleanup).toContain(`scoreboard objectives remove ${objective}`);
@@ -1968,7 +2076,13 @@ describe("a parkour course", () => {
         const widestUp = { easy: 1, medium: 2, hard: 2 };
         for (const { difficulty, jumps, seed } of shapes) {
             const course = parkour.course(
-                { place: { mode: "players" }, jumps, difficulty, height: 30 },
+                {
+                    place: { mode: "players" },
+                    jumps,
+                    difficulty,
+                    height: 30,
+                    shapes: [...catalog.PARKOUR_SHAPES]
+                },
                 seed,
                 { x: 0, z: 0 },
                 80
@@ -1993,8 +2107,8 @@ describe("a parkour course", () => {
         }
     });
 
-    it("leaves nothing in reach but the next platform, in rows and in a tower", () => {
-        for (const shape of ["rows", "tower"] as const)
+    it("leaves nothing in reach but the next platform, in every shape", () => {
+        for (const shape of catalog.PARKOUR_SHAPES)
             for (const { difficulty, jumps, seed } of shapes) {
                 const course = parkour.course(
                     { place: { mode: "players" }, jumps, difficulty, height: 30, shapes: [shape] },
@@ -2011,7 +2125,13 @@ describe("a parkour course", () => {
     it("leaves head room over every platform and keeps everything in its volume, net at the bottom", () => {
         for (const { difficulty, jumps, seed } of shapes) {
             const course = parkour.course(
-                { place: { mode: "players" }, jumps, difficulty, height: 30 },
+                {
+                    place: { mode: "players" },
+                    jumps,
+                    difficulty,
+                    height: 30,
+                    shapes: [...catalog.PARKOUR_SHAPES]
+                },
                 seed,
                 { x: 7, z: 7 },
                 100
@@ -2199,7 +2319,13 @@ describe("a spleef floor", () => {
                     "polaris:tntrun/tick",
                     "polaris:dropper/tick",
                     "polaris:boat/tick",
-                    "polaris:door/tick"
+                    "polaris:maze/tick",
+                    "polaris:acid/tick",
+                    "polaris:elytra/tick",
+                    "polaris:glass/tick",
+                    "polaris:pillars/tick",
+                    "polaris:door/tick",
+                    "polaris:panel/tick"
                 ]
             });
             for (const name of ["tick", "ball", "near", "step", "probe", "hit"])
@@ -2208,10 +2334,13 @@ describe("a spleef floor", () => {
                 );
         }
         const fn = (name: string) => files.get(`data/polaris/function/spleef/${name}.mcfunction`)!;
-        // Off unless switched on, and only snowballs in the overworld.
-        expect(fn("tick")).toBe(
-            "execute if score #on polaris_spleef matches 1 in minecraft:overworld as @e[type=minecraft:snowball,distance=0..] run function polaris:spleef/ball\n"
-        );
+        // Off unless switched on, and only snowballs in the overworld - the
+        // decay game only behind its own switch.
+        expect(fn("tick").split("\n")).toEqual([
+            "execute if score #on polaris_spleef matches 1 in minecraft:overworld as @e[type=minecraft:snowball,distance=0..] run function polaris:spleef/ball",
+            "execute if score #on polaris_spleef matches 1 if score #decay polaris_spleef matches 1 run function polaris:spleef/decay",
+            ""
+        ]);
         // Followed only close round the box; gravity is taken off before it is
         // followed, and a tick's flight is tried a quarter further than it goes.
         expect(fn("ball")).toContain(
@@ -2276,6 +2405,8 @@ describe("a spleef floor", () => {
         const ours = `if score #x1 polaris_spleef matches ${-8 * 64} if score #y1 polaris_spleef matches ${bottom * 64} if score #z1 polaris_spleef matches ${35 * 64}`;
         expect(snowballPack.stopLines(floor.boxes)).toEqual([
             `execute ${ours} run kill @e[type=minecraft:armor_stand,tag=polaris_spleef_probe]`,
+            `execute ${ours} run kill @e[type=minecraft:armor_stand,tag=polaris_spleef_fuse]`,
+            `execute ${ours} run scoreboard players set #decay polaris_spleef 0`,
             `execute ${ours} run scoreboard players set #on polaris_spleef 0`
         ]);
         // Nothing for an arena with no snow.
@@ -2291,6 +2422,174 @@ describe("a spleef floor", () => {
             snowballPack.packEnabled("There are 1 data pack(s) enabled: [vanilla (built-in)]")
         ).toBe(false);
     });
+    it("plays the decay game in the pack only when armed for it, taking only red snow after its fuse", () => {
+        const floor = spleef.arena(
+            { place: { mode: "players" }, size: 5, height: 30 },
+            { x: -3, z: 40 },
+            100
+        );
+        const bottom = floor.floors.at(-1)!;
+        // A snowball game never decays; a decay game is switched to it.
+        expect(snowballPack.armLines(floor)).toContain(
+            "scoreboard players set #decay polaris_spleef 0"
+        );
+        const lines = snowballPack.armLines(floor, true);
+        expect(lines).toContain("scoreboard players set #decay polaris_spleef 1");
+        expect(lines.at(-1)).toBe("scoreboard players set #on polaris_spleef 1");
+        // A player's feet count from the lowest floor to a jump over the top one.
+        expect(lines).toContain(`scoreboard players set #fy1 polaris_spleef ${bottom * 64}`);
+        expect(lines).toContain(
+            `scoreboard players set #fy2 polaris_spleef ${(100 + 3 + 1) * 64 - 1}`
+        );
+        // Fuses of an earlier game never take this one's snow.
+        expect(lines).toContain("kill @e[type=minecraft:armor_stand,tag=polaris_spleef_fuse]");
+
+        const files = snowballPack.packFiles();
+        const fn = (name: string) =>
+            files.get(`data/polaris/function/spleef/${name}.mcfunction`)!.trim().split("\n");
+        expect(fn("tick")[1]).toBe(
+            "execute if score #on polaris_spleef matches 1 if score #decay polaris_spleef matches 1 run function polaris:spleef/decay"
+        );
+        // Each corner of the feet: a fuse, then red - only on white snow, so a
+        // block two corners share gets one fuse.
+        const under = fn("under");
+        expect(under).toHaveLength(4 * 2 + 2);
+        for (let corner = 0; corner < 4; corner += 1) {
+            expect(under[corner * 2]).toContain(`if block ~ ~ ~ ${spleef.FLOOR} run summon`);
+            expect(under[corner * 2 + 1]).toContain(
+                `if block ~ ~ ~ ${spleef.FLOOR} run setblock ~ ~ ~ ${spleef.WARN}`
+            );
+        }
+        expect(under.at(-2)).toBe(
+            `scoreboard players set @e[type=minecraft:armor_stand,tag=polaris_spleef_new] polaris_spleef ${snowballPack.DECAY_TICKS}`
+        );
+        // Gone only where it is still red.
+        expect(fn("gone")[0]).toBe(`fill ~ ~ ~ ~ ~ ~ minecraft:air replace ${spleef.WARN}`);
+        expect(fn("decay")[0]).toBe(
+            "scoreboard players remove @e[type=minecraft:armor_stand,tag=polaris_spleef_fuse] polaris_spleef 1"
+        );
+    });
+
+    it("closes the floors in from the walls, a red ring ahead, until nothing is left", () => {
+        const size = 4;
+        const floor = spleef.arena(
+            { place: { mode: "players" }, size, height: 30 },
+            { x: 10, z: -20 },
+            80
+        );
+        expect(spleef.shrunk(spleef.SHRINK_AFTER_MS - 1)).toBe(0);
+        expect(spleef.shrinkLines(floor, 0)).toEqual([]);
+        expect(spleef.shrunk(spleef.SHRINK_AFTER_MS)).toBe(1);
+        expect(spleef.shrunk(spleef.SHRINK_AFTER_MS + 2 * spleef.SHRINK_EVERY_MS)).toBe(3);
+
+        // Played out on a grid of one floor: white snow everywhere to start.
+        type Cell = "snow" | "red" | "air";
+        const at = floor.floors[0]!;
+        const apply = (grid: Map<string, Cell>, lines: string[]) => {
+            for (const line of lines) {
+                const m =
+                    /fill (-?\d+) (-?\d+) (-?\d+) (-?\d+) (-?\d+) (-?\d+) (\S+) replace (\S+)$/.exec(
+                        line
+                    );
+                expect(m).not.toBeNull();
+                const [x1, y1, z1, x2, y2, z2] = m!.slice(1, 7).map(Number) as number[];
+                expect(y1).toBe(y2);
+                if (y1 !== at) continue;
+                const to: Cell = m![7] === spleef.WARN ? "red" : "air";
+                const from: Cell = m![8] === spleef.WARN ? "red" : "snow";
+                for (let x = Math.min(x1!, x2!); x <= Math.max(x1!, x2!); x += 1)
+                    for (let z = Math.min(z1!, z2!); z <= Math.max(z1!, z2!); z += 1) {
+                        const key = `${x},${z}`;
+                        if (grid.get(key) === from) grid.set(key, to);
+                    }
+            }
+        };
+        const fresh = () => {
+            const grid = new Map<string, Cell>();
+            for (let x = 10 - size; x <= 10 + size; x += 1)
+                for (let z = -20 - size; z <= -20 + size; z += 1) grid.set(`${x},${z}`, "snow");
+            return grid;
+        };
+        for (let rings = 1; rings <= size + 1; rings += 1) {
+            const grid = fresh();
+            apply(grid, spleef.shrinkLines(floor, rings));
+            for (const [key, cell] of grid) {
+                const [x, z] = key.split(",").map(Number) as [number, number];
+                const ring = size - Math.max(Math.abs(x - 10), Math.abs(z + 20));
+                // Ring 0 is against the wall.
+                const want: Cell =
+                    rings > size || ring < rings ? "air" : ring === rings ? "red" : "snow";
+                expect(cell, `${rings} rings at ${key}`).toBe(want);
+            }
+        }
+        // A look missed is caught up: two looks' rings at once leave what two looks would.
+        const late = fresh();
+        apply(late, spleef.shrinkLines(floor, 3));
+        const step = fresh();
+        for (const rings of [1, 2, 3]) apply(step, spleef.shrinkLines(floor, rings));
+        expect([...late]).toEqual([...step]);
+        // A decay look over RCON never takes the red ring ahead of its time.
+        const sweeps = (rings: number) =>
+            spleef.decayLines(floor, "in", rings).filter((line) => line.includes(" run fill "));
+        for (let rings = 1; rings <= size + 1; rings += 1) {
+            const shrunk = fresh();
+            apply(shrunk, spleef.shrinkLines(floor, rings));
+            const decayed = fresh();
+            apply(decayed, spleef.shrinkLines(floor, rings));
+            apply(decayed, sweeps(rings));
+            expect([...decayed], `${rings} rings`).toEqual([...shrunk]);
+        }
+        expect(sweeps(0)).toHaveLength(floor.floors.length);
+        // Only the top floor closes in at first.
+        const touched = (lines: string[], y: number) =>
+            lines.some((line) => line.includes(` ${y} `));
+        const [top, middle, bottom] = floor.floors as [number, number, number];
+        expect(touched(spleef.shrinkLines(floor, 1), top)).toBe(true);
+        expect(touched(spleef.shrinkLines(floor, size + 1), middle)).toBe(false);
+        expect(touched(spleef.shrinkLines(floor, size + 1), bottom)).toBe(false);
+    });
+
+    it("closes the floors in one at a time, top first, each starting once the one over it is gone", () => {
+        const size = 4;
+        const floor = spleef.arena(
+            { place: { mode: "players" }, size, height: 30 },
+            { x: 10, z: -20 },
+            80
+        );
+        const whole = size + 1;
+        expect(floor.floors).toHaveLength(spleef.LAYERS);
+        for (let rings = 0; rings <= spleef.LAYERS * whole + 2; rings += 1) {
+            const each = floor.floors.map((_, index) => spleef.floorRings(floor, rings, index));
+            // One floor at most part-way; every floor over it gone, every one under it whole.
+            const going = each.findIndex((one) => one > 0 && one < whole);
+            expect(each.filter((one) => one > 0 && one < whole).length).toBeLessThanOrEqual(1);
+            each.forEach((one, index) => {
+                if (going >= 0 && index < going) expect(one).toBe(whole);
+                if (going >= 0 && index > going) expect(one).toBe(0);
+            });
+            expect(each.reduce((sum, one) => sum + one, 0)).toBe(
+                Math.min(rings, spleef.LAYERS * whole)
+            );
+            // The lines of a floor are those of that floor's own rings.
+            const lines = spleef.shrinkLines(floor, rings);
+            floor.floors.forEach((at, index) => {
+                const own = lines.filter((line) => line.includes(` ${at} `));
+                if (each[index] === 0) expect(own).toEqual([]);
+                else expect(own.length).toBeGreaterThan(0);
+            });
+        }
+        // The middle starts the look after the top is gone, and the bottom last.
+        expect(spleef.floorRings(floor, whole, 1)).toBe(0);
+        expect(spleef.floorRings(floor, whole + 1, 1)).toBe(1);
+        expect(spleef.floorRings(floor, 2 * whole + 1, 2)).toBe(1);
+        // A decay look over RCON keeps a floor not closing yet whole, its red ring included.
+        const sweep = spleef
+            .decayLines(floor, "in", 1)
+            .filter((line) => line.includes(" run fill "));
+        expect(sweep).toHaveLength(floor.floors.length);
+        expect(sweep[1]).toContain(`fill ${10 - size} ${floor.floors[1]} ${-20 - size}`);
+    });
+
     it("spreads players over the snow, never onto a wall", () => {
         const floor = spleef.arena(
             { place: { mode: "players" }, size: 5, height: 30 },
@@ -2416,7 +2715,12 @@ describe("what an arena sends", () => {
         expect(stage.clearMarked("Ana", "nbt")).toEqual([
             "clear Ana minecraft:iron_shovel{polaris_event:1b}",
             "clear Ana minecraft:snowball{polaris_event:1b}",
-            "clear Ana minecraft:oak_boat{polaris_event:1b}"
+            "clear Ana minecraft:oak_boat{polaris_event:1b}",
+            "clear Ana minecraft:cobblestone{polaris_event:1b}",
+            "clear Ana minecraft:mossy_cobblestone{polaris_event:1b}",
+            "clear Ana minecraft:stone_pickaxe{polaris_event:1b}",
+            "clear Ana minecraft:elytra{polaris_event:1b}",
+            "clear Ana minecraft:firework_rocket{polaris_event:1b}"
         ]);
         expect(stage.markedSnowballs("Ana", "components", 16)).toEqual([
             "clear Ana minecraft:snowball[minecraft:custom_data={polaris_event:1b}]",
@@ -2571,8 +2875,9 @@ describe("an arena is built only into air and taken down only where it is ours",
 
     it("takes it down by replacing only its own kinds of block with air, in its own box", () => {
         const box = duel.duelBox({ x: 100, z: 200 }, 100);
+        // Its own kinds, and the snow that may have fallen on it first.
         expect(arena.teardown({ box, blocks: duel.DUEL_BLOCKS })).toEqual(
-            duel.DUEL_BLOCKS.map(
+            ["minecraft:snow", ...duel.DUEL_BLOCKS].map(
                 (block) =>
                     `execute in minecraft:overworld run fill 92 100 189 108 107 211 minecraft:air replace ${block}`
             )
@@ -2622,11 +2927,10 @@ describe("the kit is marked, and only it is taken back", () => {
             const clears = lines.filter((line) => line.startsWith("clear "));
             expect(clears).toHaveLength(build.KIT_IDS.length);
             expect(clears.every((line) => line.includes("polaris_event:1b"))).toBe(true);
-            // Fall-proof first; their game mode only once home.
-            expect(lines.slice(0, 2)).toEqual([
-                "effect give Ana minecraft:slow_falling 10 0 true",
-                "effect give Ana minecraft:resistance 10 4 true"
-            ]);
+            // Fall-proof first - never by Slow Falling, which the server's
+            // floating check kicks for; their game mode only once home.
+            expect(lines[0]).toBe("effect give Ana minecraft:resistance 10 4 true");
+            expect(lines.some((line) => line.includes("slow_falling"))).toBe(false);
             expect(lines.some((line) => line.startsWith("gamemode "))).toBe(false);
             expect(arena.homeMode(ANA)).toBe("gamemode survival Ana");
         }
@@ -2642,10 +2946,11 @@ describe("the kit is marked, and only it is taken back", () => {
     it("lets the kit's glass go only on the plot and on itself, and its brush break only the glass", () => {
         for (const marker of ["components", "tag"] as const) {
             const lines = build.kitCommands("Ana", marker);
-            expect(lines).toHaveLength(build.KIT_BLOCKS.length + 1);
+            const brushes = marker === "components" ? 3 : 1;
+            expect(lines).toHaveLength(build.KIT_BLOCKS.length + brushes);
             expect(lines.every((line) => commandBytes(line) <= COMMAND_BYTES_MAX)).toBe(true);
             // The brush first, so it lands in the hotbar; the glass after it.
-            const glass = lines[1]!;
+            const glass = lines[brushes]!;
             expect(glass).toContain(
                 marker === "components" ? "minecraft:can_place_on={blocks:[" : "CanPlaceOn:["
             );
@@ -2668,7 +2973,7 @@ describe("the kit is marked, and only it is taken back", () => {
         for (const palette of Object.keys(build.PALETTES) as build.Palette[]) {
             const blocks = build.PALETTES[palette].blocks;
             const lines = build.kitCommands("Ana", "components", palette);
-            expect(lines).toHaveLength(blocks.length + 1);
+            expect(lines).toHaveLength(blocks.length + 3);
             expect(lines.length).toBeLessThanOrEqual(36);
             expect(lines.every((line) => commandBytes(line) <= COMMAND_BYTES_MAX)).toBe(true);
             // The brush breaks this set and nothing else; all of it is taken back and cleared.
@@ -2680,6 +2985,7 @@ describe("the kit is marked, and only it is taken back", () => {
             expect(blocks).not.toContain(build.FLOOR);
         }
         expect(build.kitCommands("Ana", "tag", "wool")[1]).toContain("minecraft:white_wool");
+        expect(build.kitCommands("Ana", "components", "wool")[3]).toContain("minecraft:white_wool");
     });
 
     it("keeps what a player drops theirs, and sends it after them", () => {
@@ -3163,7 +3469,14 @@ describe("a parkour course's traps", () => {
 describe("a parkour course's climbs, moving platforms and looks", () => {
     const course = (difficulty: "easy" | "medium" | "hard", seed: string, theme = "random") =>
         parkour.course(
-            { place: { mode: "players" }, jumps: 40, difficulty, height: 30, theme } as never,
+            {
+                place: { mode: "players" },
+                jumps: 40,
+                difficulty,
+                height: 30,
+                theme,
+                shapes: catalog.PARKOUR_SHAPES
+            } as never,
             seed,
             { x: 0, z: 0 },
             100
@@ -3282,7 +3595,7 @@ describe("a parkour course's climbs, moving platforms and looks", () => {
         }
         expect(changed).toBeGreaterThan(0);
         expect(stage.EMPTY_STAGE.design).toBe(1);
-        expect(parkour.DESIGN).toBe(4);
+        expect(parkour.DESIGN).toBe(5);
     });
 
     it("draws one of four looks for a run, or the one chosen, keeping checkpoints lime", () => {
@@ -3294,5 +3607,104 @@ describe("a parkour course's climbs, moving platforms and looks", () => {
         expect(frost.theme).toBe("frost");
         expect(frost.boxes.some((box) => box.block === "minecraft:packed_ice")).toBe(true);
         expect(frost.boxes.some((box) => box.block === "minecraft:lime_concrete")).toBe(true);
+    });
+});
+
+describe("a build battle's brush and what it breaks", () => {
+    it("mines the material at once from 1.20.5, and keeps to what it may break", () => {
+        const brush = build.kitCommands("Ana", "components", "concrete")[0]!;
+        expect(brush).toContain("minecraft:can_break={blocks:[");
+        expect(brush).toContain("minecraft:tool={default_mining_speed:");
+        expect(brush).toContain("correct_for_drops:true");
+        for (const palette of Object.keys(build.PALETTES) as build.Palette[])
+            for (const marker of ["components", "tag"] as const)
+                for (const line of build.kitCommands("Abcdefghijklmnop", marker, palette))
+                    expect(commandBytes(line)).toBeLessThanOrEqual(COMMAND_BYTES_MAX);
+        expect(build.kitCommands("Ana", "tag")[0]).not.toContain("tool");
+    });
+
+    it("breaks glass and sea lanterns whole, however the version spells silk touch, and hands one brush", () => {
+        const [levels, map, plain] = build.kitCommands("Ana", "components", "quartz");
+        expect(levels).toMatch(/^give Ana minecraft:stick\[/);
+        expect(levels).toContain('minecraft:enchantments={levels:{"minecraft:silk_touch":1}}');
+        // The spellings after the first go only to whoever the first gave nothing.
+        const unlessHeld =
+            'give @a[name=Ana,nbt=!{Inventory:[{id:"minecraft:stick",components:{"minecraft:custom_data":{polaris_event:1b}}}]}] minecraft:stick[';
+        expect(map!.startsWith(unlessHeld)).toBe(true);
+        expect(map).toContain('minecraft:enchantments={"minecraft:silk_touch":1}');
+        expect(plain!.startsWith(unlessHeld)).toBe(true);
+        expect(plain).not.toContain("enchantments");
+        expect(plain).toContain("minecraft:can_break={blocks:[");
+        const old = build.kitCommands("Ana", "tag", "glass")[0]!;
+        expect(old).toContain('Enchantments:[{id:"minecraft:silk_touch",lvl:1s}]');
+        expect(old).toContain("CanDestroy:[");
+    });
+
+    it("turns what it broke back into kit, never what somebody threw", () => {
+        const box = { x1: 0, y1: 60, z1: 0, x2: 20, y2: 70, z2: 20 };
+        for (const marker of ["components", "tag"] as const) {
+            const [line] = build.reclaimLines(box, marker, "glass");
+            expect(line).toContain("unless data entity @s Thrower");
+            expect(line).toContain("polaris_event:1b");
+            expect(line).toContain(`"${build.FLOOR}"`);
+            expect(commandBytes(line!)).toBeLessThanOrEqual(COMMAND_BYTES_MAX);
+        }
+    });
+});
+
+describe("the ice boat race, retired", () => {
+    it("is never offered nor saved, and a saved one is read as a downhill race", () => {
+        expect(catalog.OFFERED_KINDS).not.toContain("boat-race");
+        expect(catalog.OFFERED_KINDS).toContain("downhill-race");
+        const base = catalog.newPreset("boat-race", "ice", "Friday boats");
+        const rewards = {
+            ...base.rewards,
+            first: { items: [{ id: "minecraft:emerald", count: 9 }], levels: 3 }
+        };
+        const ice = {
+            ...base,
+            enabled: false,
+            minutes: 7,
+            minPlayers: 3,
+            options: { place: { mode: "fixed" as const, x: 10, z: -4 }, laps: 4, height: 35 },
+            rewards
+        };
+        const read = catalog.readEventsConfig({
+            [catalog.EVENTS_KEY]: {
+                presets: [
+                    ice,
+                    catalog.newPreset("boat-race", "plain", "Carrera de barcos"),
+                    catalog.newPreset("trivia", "quiz")
+                ],
+                schedules: [{ id: "fri", presetId: "ice", days: [5], at: "20:00" }],
+                settings: { random: { enabled: true, pool: [{ presetId: "ice", weight: 2 }] } }
+            }
+        });
+        expect(read.presets.map((one) => one.kind)).not.toContain("boat-race");
+        const carried = read.presets.find((one) => one.id === "ice")!;
+        expect(carried).toMatchObject({
+            kind: "downhill-race",
+            name: "Friday boats",
+            enabled: false,
+            minutes: 7,
+            minPlayers: 3,
+            rewards
+        });
+        expect(carried.options).toEqual({
+            ...catalog.newPreset("downhill-race", "x").options,
+            place: { mode: "fixed", x: 10, z: -4 },
+            height: 35
+        });
+        expect(read.presets.find((one) => one.id === "plain")!.name).toBe(
+            catalog.KIND_NAMES["downhill-race"].es
+        );
+        expect(read.schedules.map((one) => one.presetId)).toEqual(["ice"]);
+        expect(read.settings.random.pool).toEqual([{ presetId: "ice", weight: 2 }]);
+        expect(catalog.eventsConfigSchema.safeParse(read).success).toBe(true);
+        const saved = catalog.eventsConfigSchema.safeParse({
+            ...read,
+            presets: [...read.presets, catalog.newPreset("boat-race", "again")]
+        });
+        expect(saved.success).toBe(false);
     });
 });

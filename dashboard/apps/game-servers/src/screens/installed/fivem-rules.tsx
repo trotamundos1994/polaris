@@ -23,7 +23,17 @@ import { RestartPlanner } from "./restart-planner";
 import { useCallback, useEffect, useState } from "react";
 import type { FivemRule } from "../../lib/fivem/service";
 import { AlertTriangle, Loader2, RefreshCw, RotateCcw, Search } from "lucide-react";
-import { Button, Card, CardBody, Input, Select, Skeleton, Switch, cn } from "@polaris/ui";
+import {
+    Button,
+    Card,
+    CardBody,
+    Input,
+    Select,
+    Skeleton,
+    Switch,
+    cn,
+    useOptimisticToggle
+} from "@polaris/ui";
 import {
     settingError,
     switchIsOn,
@@ -43,6 +53,7 @@ const KEPT_RULES_MS = 24 * 3_600_000;
 export function FivemRules({
     installedAppId,
     canManage,
+    playersOnline = 0,
     running
 }: {
     installedAppId: string;
@@ -50,6 +61,8 @@ export function FivemRules({
     canManage: boolean;
     /** Whether the server is up. The config is a file inside its container, so a
      *  stopped server can be neither read nor changed. */
+    /** Who a restart now would disconnect. */
+    playersOnline?: number;
     running: boolean;
 }) {
     const t = useGameText("fivem");
@@ -111,14 +124,17 @@ export function FivemRules({
 
     /** Write one line, or take it out with null. What is drawn afterwards is what
      *  the file now holds, so a row never shows something that was not written. */
-    async function apply(setting: FivemSetting, value: string | null): Promise<void> {
+    async function apply(
+        setting: FivemSetting,
+        value: string | null
+    ): Promise<{ error: string } | undefined> {
         if (value !== null) {
             const problem = settingError(setting, value, t);
             if (problem) {
                 setError(
                     `${t(setting.label)}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`
                 );
-                return;
+                return { error: problem };
             }
         }
         setBusy(setting.key);
@@ -127,11 +143,12 @@ export function FivemRules({
         if (result.error) {
             setBusy(null);
             setError(result.error);
-            return;
+            return { error: result.error };
         }
         await load();
         setBusy(null);
         setChanged(true);
+        return undefined;
     }
 
     const ruleFor = (key: string): FivemRule | null =>
@@ -144,7 +161,7 @@ export function FivemRules({
                 <Button
                     size="icon"
                     variant="ghost"
-                    className="ml-auto"
+                    className="ms-auto"
                     aria-label={t("rules.readTheConfigAgain")}
                     title={t("rules.readTheConfigAgain")}
                     disabled={loading}
@@ -170,6 +187,7 @@ export function FivemRules({
                 <RestartPlanner
                     installedAppId={installedAppId}
                     running={running}
+                    playersOnline={playersOnline}
                     changed={changed}
                     reason={t("rules.restartReason")}
                     onRestarted={() => {
@@ -183,13 +201,13 @@ export function FivemRules({
                 are drawn at once; only what the config says waits for the
                 container. */}
             <label className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Search className="pointer-events-none absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                     placeholder={t("rules.findASettingByWhat")}
                     aria-label={t("rules.findASetting")}
-                    className="pl-8"
+                    className="ps-8"
                 />
             </label>
 
@@ -210,6 +228,7 @@ export function FivemRules({
                                     loading={loading}
                                     disabled={!canManage || !running || rules === null || !fresh}
                                     onChange={(value) => void apply(setting, value)}
+                                    onSwitch={(value) => apply(setting, value)}
                                 />
                             ))}
                         </CardBody>
@@ -233,7 +252,8 @@ function SettingRow({
     busy,
     loading,
     disabled,
-    onChange
+    onChange,
+    onSwitch
 }: {
     setting: FivemSetting;
     /** What the config sets, or null while the file has not been read. */
@@ -246,12 +266,20 @@ function SettingRow({
     loading: boolean;
     disabled: boolean;
     onChange: (next: string | null) => void;
+    /** A switch's new value, saved at once; a refused save puts the switch back. */
+    onSwitch: (next: string | null) => Promise<unknown>;
 }) {
     const t = useGameText("fivem");
     // Never the value for a secret: the reading does not carry one, and the row
     // says whether it is set instead - which is the only thing anybody needs to
     // read off it.
     const value = rule?.value ?? null;
+    const [on, setOn] = useOptimisticToggle(
+        setting.type === "boolean" && switchIsOn(setting, value),
+        (next) => onSwitch(switchValue(setting, next)),
+        // `apply` has already said why on the screen.
+        { onRefused: () => undefined }
+    );
     const isSet = rule?.set ?? false;
     const [draft, setDraft] = useState(value ?? "");
     useEffect(() => setDraft(value ?? ""), [value]);
@@ -263,7 +291,7 @@ function SettingRow({
                 !first && "border-t border-border"
             )}
         >
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-[1_1_16rem]">
                 <p className="flex items-center gap-2 text-sm font-medium">
                     {t(setting.label)}
                     {/* What FiveM calls it. Quiet, because it is not what the row is
@@ -297,7 +325,7 @@ function SettingRow({
                     )}
                 />
             ) : (
-                <div className="flex items-center gap-2">
+                <div className="ms-auto flex items-center gap-2">
                     {/* Only offered for a line the config actually has: there is nothing
                         to take back otherwise, and a button that does nothing is worse
                         than no button. */}
@@ -316,9 +344,9 @@ function SettingRow({
                     {setting.type === "boolean" ? (
                         <Switch
                             aria-label={t(setting.label)}
-                            disabled={disabled || busy}
-                            checked={switchIsOn(setting, value)}
-                            onChange={(next: boolean) => onChange(switchValue(setting, next))}
+                            disabled={disabled}
+                            checked={on}
+                            onChange={setOn}
                         />
                     ) : setting.type === "choice" ? (
                         <Select

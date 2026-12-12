@@ -38,8 +38,20 @@ export const OFFICE_FIELDS = {
     doc: { body: OFFICE_FIELD },
     /** A workbook: the cells, and the shape of the sheets around them. */
     sheet: { cells: "cells", shape: "shape" },
-    /** A deck: the slides in order, and every box keyed by slide and box. */
-    slides: { slides: "slides", boxes: "boxes" },
+    /** A deck: the slides in order, every box keyed by slide and box, each
+     *  slide's speaker notes keyed by slide, each picture kept once, the
+     *  deck's theme, each slide's own background keyed by slide, and each
+     *  slide's transition and animations keyed by slide. */
+    slides: {
+        slides: "slides",
+        boxes: "boxes",
+        notes: "notes",
+        images: "images",
+        theme: "theme",
+        backgrounds: "backgrounds",
+        transitions: "transitions",
+        animations: "animations"
+    },
     /** A drawing: the elements, and the canvas state around them. */
     diagram: { shapes: "shapes", scene: "scene" },
     /** A comparison: what is being compared, against what, and every answer. */
@@ -60,7 +72,7 @@ export function documentState(doc: Y.Doc): Uint8Array {
 }
 
 /** How much of a document the list and the search hold. Long enough to
- *  recognise it by, short enough that a hundred rows are not a page of prose. */
+ *  recognize it by, short enough that a hundred rows are not a page of prose. */
 export const MAX_EXCERPT = 600;
 
 /**
@@ -77,11 +89,7 @@ export function excerptOf(doc: Y.Doc): string {
         collect(shared, words);
         if (words.join(" ").length >= MAX_EXCERPT) break;
     }
-    return words
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, MAX_EXCERPT);
+    return words.join(" ").replace(/\s+/g, " ").trim().slice(0, MAX_EXCERPT);
 }
 
 /** The text under one shared type, however deeply it nests. */

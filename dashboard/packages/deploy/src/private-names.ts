@@ -26,10 +26,11 @@ export const PRIVATE_DOMAIN_SUFFIX = "polaris.internal";
 
 /**
  * The image the port-80 forwarder runs: socat on Alpine, pinned to the digest of
- * its 1.8.1.3 release so a moved tag can never change what runs beside a service.
+ * its 1.8.1.3 rebuild of 2026-12-05 (Alpine 3.25) so a moved tag can never
+ * change what runs beside a service.
  */
 export const FORWARDER_IMAGE =
-    "alpine/socat:1.8.1.3@sha256:5ffbd6ae916cbad86a58fabe0d6d5a6fd5c2b47ddf031e82996baac9300e732f";
+    "alpine/socat:1.8.1.3@sha256:0e7fa20211dba39c1759e602901c4b0121a17ab626cdce7f2c001ad73a5f6771";
 
 /** The port the forwarder answers on. */
 export const PORTLESS_PORT = 80;
@@ -91,7 +92,7 @@ export function forwarderScript(port: number): string {
     return [
         `until ${listening(port)}; do sleep 1; ${alive}; done;`,
         `if ${listening(PORTLESS_PORT)}; then while sleep 15; do ${alive}; done; fi;`,
-        `socat TCP4-LISTEN:${PORTLESS_PORT},fork,reuseaddr ${target} & pid=$!`,
+        `socat TCP4-LISTEN:${PORTLESS_PORT},fork,reuseaddr ${target} & pid=$!;`,
         `socat TCP6-LISTEN:${PORTLESS_PORT},fork,reuseaddr,ipv6only=1 ${target} 2>/dev/null &`,
         `while sleep 15; do kill -0 $pid 2>/dev/null || exit 1; ${alive}; done`
     ].join(" ");

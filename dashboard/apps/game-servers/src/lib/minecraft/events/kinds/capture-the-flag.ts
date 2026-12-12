@@ -1,6 +1,6 @@
 /**
  * Capture the flag's arena and commands: two teams set up as a duel's
- * (`team-duel.ts`, its kit, its `downHearts` send-back and shield, its kill
+ * (`team-duel.ts`, its kit, its death and send-back and shield, its kill
  * credit), a long closed arena in the air with a base at each end - its floor
  * in the team's color, a banner standing on a light at its back - and cover
  * between them drawn from the run's id.
@@ -14,7 +14,7 @@
  * The flag is the banner. A player touching the other team's takes it off its
  * stand and wears it on their head (marked as the kit, so it is taken back),
  * glowing and slowed a little. Brought home while their own flag stands at
- * home, it is a capture; brought low on the way, they drop it and it goes back
+ * home, it is a capture; dying on the way, they drop it and it goes back
  * on its stand. Where each flag is, is written into the run (`FlagState`), and
  * every tick puts the stands as that says, so a restart leaves them right.
  *
@@ -26,6 +26,7 @@ import type { Box } from "../state";
 import type { Spot } from "./arena";
 import { seeded } from "../trivia-bank";
 import type { Fill } from "./arena-game";
+import * as decor from "./arena-decor";
 
 /** The layout's version, written into the run when it is built. */
 export const DESIGN = 1;
@@ -97,7 +98,7 @@ export const stateSchema = z.object({
     design: z.number().int().default(DESIGN),
     /** Each team's flag: home on its stand, or carried by somebody. */
     flags: z.tuple([flagSchema, flagSchema]).default([{ carrier: null }, { carrier: null }]),
-    /** Players each one brought low: what breaks a tie on captures. */
+    /** Players each one killed: what breaks a tie on captures. */
     kills: z.record(z.number().int()).default({})
 });
 export type FlagState = z.infer<typeof stateSchema>;
@@ -475,4 +476,12 @@ export function droppedLines(name: string): string[] {
 /** Who wins a tie on captures: the one who brought more players low. */
 export function tiebreakOf(state: FlagState, names: readonly string[]): Record<string, number> {
     return Object.fromEntries(names.map((name) => [name, -(state.kills[name] ?? 0)]));
+}
+
+/** Where the season's pieces go (`arena-decor`): in the barrier over each
+ *  corner's post of light, a full block where a full block was. */
+export function decorSpots(box: Box): decor.Spot[] {
+    return decor
+        .corners(box.x1, box.z1, box.x2, box.z2, box.y1 + 4)
+        .map((at): decor.Spot => ({ ...at, kind: "set", replaces: BARRIER }));
 }

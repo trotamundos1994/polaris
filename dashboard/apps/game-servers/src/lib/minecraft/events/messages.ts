@@ -8,6 +8,7 @@
  */
 
 import type { Heading } from "./commands";
+import type { Decoration } from "../seasonal";
 import * as search from "./place-search";
 import {
     itemName,
@@ -48,6 +49,47 @@ export function mark(value: string | number, back: string): string {
 }
 
 const { bad: BAD, reason: REASON, good: GOOD, warn: WARN, info: INFO } = PALETTE;
+
+/**
+ * The palette in a season's colors, for what the event says of the season
+ * itself (`season-ambience.ts`): the tag and the picked-out values in orange
+ * and purple through Halloween, red and green through winter. Everything else
+ * - a call-off in red, a win in green - keeps its meaning.
+ */
+export const SEASON_PALETTE: Readonly<
+    Record<Decoration, Readonly<Record<keyof typeof PALETTE, string>>>
+> = {
+    halloween: { ...PALETTE, tag: "&6&l", mark: "&5&l", good: "&6", info: "&8" },
+    winter: { ...PALETTE, tag: "&c&l", mark: "&a&l", good: "&a", info: "&f" }
+};
+
+const SEASON_GREETING: Readonly<Record<Decoration, Text>> = {
+    halloween: {
+        en: "Happy Halloween! The arena is dressed for the night.",
+        es: "¡Feliz Halloween! La arena se ha vestido para la noche."
+    },
+    winter: {
+        en: "Happy holidays! The arena is dressed for winter.",
+        es: "¡Felices fiestas! La arena se ha vestido para el invierno."
+    }
+};
+
+/** Said to whoever is in as it starts, in the season's colors. */
+export function seasonGreeting(season: Decoration, language: Language): string {
+    const colors = SEASON_PALETTE[season];
+    return `${colors.tag}${pick(SEASON_GREETING[season], language)}`;
+}
+
+const SEASON_WIN: Readonly<Record<Decoration, Text>> = {
+    halloween: { en: "A spooky win for", es: "Una victoria de miedo para" },
+    winter: { en: "A festive win for", es: "Una victoria festiva para" }
+};
+
+/** Said to everybody as the winner's fireworks go up. */
+export function seasonWin(season: Decoration, name: string, language: Language): string {
+    const colors = SEASON_PALETTE[season];
+    return `${colors.good}${pick(SEASON_WIN[season], language)} ${colors.mark}${name}${colors.good}!`;
+}
 
 /** What to do, in one line, said when the countdown starts and again at the start. */
 const RULES: Readonly<Record<EventKind, Text>> = {
@@ -112,8 +154,8 @@ const RULES: Readonly<Record<EventKind, Text>> = {
         es: "Defiende el punto marcado de cada oleada. Si mueres no pierdes nada."
     },
     "meteor-shower": {
-        en: "Meteors of ore are falling. Mine them first: every block counts.",
-        es: "Caen meteoritos de mena. Pícalos antes que nadie: cada bloque cuenta."
+        en: "Meteors of ore are falling. Follow the arrow and the beam, and mine them first: every block counts, and the heart, where there is one, five.",
+        es: "Caen meteoritos de mena. Sigue la flecha y el haz y pícalos antes que nadie: cada bloque cuenta, y el centro, si lo hay, cinco."
     },
     parkour: {
         en: "Fastest to the finish wins; a fall only sends you back to your checkpoint.",
@@ -170,6 +212,42 @@ const RULES: Readonly<Record<EventKind, Text>> = {
     "boss-fishing": {
         en: "A legendary fish is on the line. Every catch wears it down; whoever caught the most when it is landed wins.",
         es: "Hay un pez legendario enganchado. Cada captura lo agota; gana quien más haya pescado cuando lo saquéis."
+    },
+    "nether-maze": {
+        en: "Find the goal: the room in the middle of one of the maze's floors, any of them, with stairs between them. Fire, magma, lava and the doorway flames send you back; soul sand slows you down.",
+        es: "Encuentra la meta: la sala del centro de una de las plantas del laberinto, cualquiera, unidas por escaleras. El fuego, el magma, la lava y las llamas de las puertas te devuelven; la arena de almas te frena."
+    },
+    "acid-rain": {
+        en: "Stay under cover: the rain fills your acid bar, and full you are out. It comes in waves and eats roofs; patch yours, and in each calm run for the glowing supplies. Your pickaxe breaks any shelter, yours or anybody else's.",
+        es: "Quédate a cubierto: la lluvia llena tu barra de ácido y, llena, quedas fuera. Llega en oleadas y se come los techos; repara el tuyo y, en cada calma, corre a por los suministros que brillan. Tu pico rompe cualquier refugio, tuyo o ajeno."
+    },
+    "elytra-race": {
+        en: "Fly through every ring in order, lap after lap. Rings and boosters give rockets; falling, landing or missing a ring sends you back to your last one.",
+        es: "Cruza cada aro en orden, vuelta tras vuelta. Los aros y los propulsores dan cohetes; caer, aterrizar o saltarte un aro te devuelve al último."
+    },
+    "downhill-race": {
+        en: "Ride your boat down the ice from the start at the top through every gate. The first over the finish at the bottom wins.",
+        es: "Baja en barca por el hielo desde la salida en lo alto pasando por cada puerta. Gana el primero en cruzar la meta de abajo."
+    },
+    impostor: {
+        en: "The crew does its tasks round the station; a hidden impostor kills with a hit. Report a body or press the button on the table, then vote somebody out.",
+        es: "La tripulación hace sus tareas por la estación; un impostor oculto mata de un golpe. Reporta un cuerpo o pulsa el botón de la mesa y votad a quién expulsar."
+    },
+    "glass-bridge": {
+        en: "Cross the bridge row by row. In every row one glass panel holds and the other breaks under you; fall and you are out. The first across wins.",
+        es: "Cruza el puente fila a fila. En cada fila un panel de cristal aguanta y el otro se rompe bajo tus pies; si caes, quedas fuera. Gana el primero en cruzar."
+    },
+    "tug-of-war": {
+        en: "Two teams on a rope. Right-click with your rod to pull; drag the marker over your line and the other team drops into the water.",
+        es: "Dos equipos y una cuerda. Haz clic derecho con la caña para tirar; arrastra la marca hasta tu línea y el otro equipo cae al agua."
+    },
+    pillars: {
+        en: "A pillar each, an item every few seconds. Bridge, fight and be the last one left. Nothing of yours is lost.",
+        es: "Un pilar cada uno, un objeto cada pocos segundos. Tiende puentes, lucha y sé el último en pie. No pierdes nada tuyo."
+    },
+    "knockback-brawl": {
+        en: "Everybody on one platform with a stick that pushes hard. Knock the others off and be the last one on it. Nobody gets hurt.",
+        es: "Todos en una plataforma con un palo que empuja fuerte. Tira a los demás y sé el último en ella. Nadie sale herido."
     }
 };
 
@@ -409,6 +487,26 @@ export function droppedAtFeet(count: number, item: string, language: Language): 
     return language === "es"
         ? `${WARN}Inventario lleno: ${mark(`${count} ${item}`, WARN)} han caído a tus pies. Recógelos antes de que desaparezcan.`
         : `${WARN}Inventory full: ${mark(`${count} ${item}`, WARN)} fell at your feet. Pick them up before they despawn.`;
+}
+
+/** Stacks of their own things given back with no room left, dropped where they
+ *  stand as theirs: only they can pick them up, and they never despawn. */
+export function keptAtFeet(count: number, language: Language): string {
+    const stacks = count === 1 ? "1 stack" : `${count} stacks`;
+    return language === "es"
+        ? `${WARN}Inventario lleno: ${mark(stacks, WARN)} de tus cosas están a tus pies. Solo tú puedes recogerlos y no desaparecen.`
+        : `${WARN}Inventory full: ${mark(stacks, WARN)} of your things are at your feet. Only you can pick them up, and they stay until you do.`;
+}
+
+export function mendedWith(
+    count: number,
+    points: number,
+    rest: boolean,
+    language: Language
+): string {
+    return language === "es"
+        ? `${GOOD}Tu equipo con Reparación se ha reparado: ${mark(count, GOOD)} objeto(s) con ${mark(points, GOOD)} de experiencia.${rest ? " El resto va a tu barra." : ""}`
+        : `${GOOD}Your Mending gear was repaired: ${mark(count, GOOD)} item(s) with ${mark(points, GOOD)} experience.${rest ? " The rest goes on your bar." : ""}`;
 }
 
 export function rewardWaiting(language: Language): string {
@@ -777,16 +875,57 @@ export function meteorAt(
         : `${WARN}A meteor of ${mark(blocks, WARN)} ore blocks landed at ${mark(`X ${x} Y ${y} Z ${z}`, WARN)}. Look for the beam of light.`;
 }
 
-/** How far the latest meteor still unmined is from a player, and which way. */
+/** Said as an infected meteor lands: what the sculk round it does, and how
+ *  to be rid of it. */
+export function meteorInfected(language: Language): string {
+    return language === "es"
+        ? `${INFO}Su cráter está infectado: el sculk se extiende, envenena y ralentiza. Rómpelo para limpiar el suelo.`
+        : `${INFO}Its crater is infected: the sculk creeps out, poisons and slows. Break it to cleanse the ground.`;
+}
+
+/** How far the latest meteor still unmined is from a player, and which way:
+ *  an arrow from the way they look first, when there is one. */
 export function meteorGuide(
     meters: number,
     heading: Heading,
     left: number,
+    language: Language,
+    arrow = ""
+): string {
+    const pointer = arrow ? `&e&l${arrow}&r ` : "";
+    return language === "es"
+        ? `${pointer}&6Meteorito: &f${meters} m &eal &f${HEADING_ES[heading]}&e, quedan &f${left}&e bloques`
+        : `${pointer}&6Meteor: &f${meters} m &e${heading}&e, &f${left}&e blocks left`;
+}
+
+/** The bar over a meteor shower: how many are down to mine, how many are
+ *  still to fall, and the time left. */
+export function meteorBar(
+    name: string,
+    down: number,
+    coming: number,
+    secondsLeft: number,
     language: Language
 ): string {
+    const parts =
+        language === "es"
+            ? [`${down} por picar`, ...(coming > 0 ? [`${coming} por caer`] : [])]
+            : [`${down} to mine`, ...(coming > 0 ? [`${coming} still to fall`] : [])];
+    return `${name} - ${parts.join(", ")} - ${clock(secondsLeft)}`;
+}
+
+const HEART_NAMES: Readonly<Record<string, { en: string; es: string }>> = {
+    ancient_debris: { en: "ancient debris", es: "escombros ancestrales" },
+    diamond_ore: { en: "diamond ore", es: "mena de diamante" }
+};
+
+/** Said as a meteor with a heart lands: what it is, and what it counts. */
+export function meteorHeart(heart: string, points: number, language: Language): string {
+    const plain = heart.replace(/_/g, " ");
+    const named = HEART_NAMES[heart] ?? { en: plain, es: plain };
     return language === "es"
-        ? `&6Meteorito: &f${meters} m &eal &f${HEADING_ES[heading]}&e, quedan &f${left}&e bloques`
-        : `&6Meteor: &f${meters} m &e${heading}&e, &f${left}&e blocks left`;
+        ? `${INFO}En su centro hay ${mark(named.es, INFO)}: vale ${mark(points, INFO)} bloques.`
+        : `${INFO}Its heart is ${mark(named.en, INFO)}: worth ${mark(points, INFO)} blocks.`;
 }
 
 export function meteorWaiting(language: Language): string {
@@ -1068,6 +1207,20 @@ export function notSurvival(language: Language): string {
         : `${WARN}Switch to survival or adventure to take part.`;
 }
 
+/** Somebody not in the event, near its space, put in adventure mode (`kinds/outsiders`). */
+export function outsiderHeld(language: Language): string {
+    return language === "es"
+        ? `${INFO}Hay un evento aquí: puedes mirarlo, pero no tocarlo.`
+        : `${INFO}An event is on here: you can watch it, but not touch it.`;
+}
+
+/** Somebody not in the event, moved out of its space (`kinds/outsiders`). */
+export function outsiderMovedOut(language: Language): string {
+    return language === "es"
+        ? `${WARN}Solo los jugadores del evento pueden entrar.`
+        : `${WARN}Only the players in the event can go in.`;
+}
+
 export function tooLate(language: Language): string {
     return language === "es"
         ? `${INFO}Ya ha empezado. Apúntate en la próxima.`
@@ -1207,6 +1360,16 @@ export function spleefOut(name: string, left: number, language: Language): strin
         : `${BAD}${mark(name, BAD)} is out. ${INFO}${mark(left, INFO)} left.`;
 }
 
+export function spleefShrinking(language: Language): string {
+    return language === "es"
+        ? `${WARN}La pista se cierra, de arriba abajo: el borde rojo cae el siguiente.`
+        : `${WARN}The floors are closing in, top first: the red edge goes next.`;
+}
+
+export function spleefShrinkingTitle(language: Language): string {
+    return language === "es" ? "&c&l¡Se cierra!" : "&c&lClosing in!";
+}
+
 export function spleefOutTitle(language: Language): string {
     return language === "es" ? "&cHas caído" : "&cYou are out";
 }
@@ -1261,11 +1424,15 @@ export function takenBack(language: Language): string {
  * it was.
  */
 export function keptOut(
-    why: "unread" | "untakeable" | "unsaved" | "unsettled",
+    why: "unread" | "untakeable" | "unsaved" | "unsettled" | "trash",
     items: readonly string[],
     language: Language
 ): string {
     const list = items.slice(0, 3).map(itemName).join(", ");
+    if (why === "trash")
+        return language === "es"
+            ? `${WARN}Vacía la papelera de tu inventario${list ? ` (${list})` : ""}: lo que hay en ella no se puede guardar a salvo, así que no entras en este.`
+            : `${WARN}Empty the trash slot in your inventory${list ? ` (${list})` : ""}: what's in it can't be put away safely, so you're not in this one.`;
     if (why === "untakeable" && list)
         return language === "es"
             ? `${WARN}Tu ${list} no se puede guardar a salvo: no entras en este. Guárdalo y únete al siguiente.`
@@ -1288,10 +1455,10 @@ export function duelEnterTitle(side: number, language: Language): string {
         : `&l${teamName(side, language)} team`;
 }
 
-export function duelEnterSubtitle(hearts: number, language: Language): string {
+export function duelEnterSubtitle(language: Language): string {
     return language === "es"
-        ? `&fA ${hearts} corazones vuelves a tu lado`
-        : `&fAt ${hearts} hearts you are sent back`;
+        ? "&fSi mueres, vuelves a tu lado con todo"
+        : "&fDie and you are back on your side, kit and all";
 }
 
 /** `Red 3 - 2 Blue - 4:10`, for the boss bar. */

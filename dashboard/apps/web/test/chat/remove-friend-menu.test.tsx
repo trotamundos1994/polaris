@@ -31,6 +31,7 @@ vi.mock("@/app/(app)/account/privacy/actions", () => ({
     removeFriendAction
 }));
 vi.mock("@/app/(app)/chat/actions", () => ({
+    messageRequestCountAction: async () => ({ count: 0 }),
     voicePresenceAction: async () => ({ inRoom: {} }),
     markChannelsReadAction: async () => ({}),
     markUnreadAction: async () => ({}),
@@ -58,13 +59,18 @@ const dm = {
     pinned: false,
     mutedUntil: null,
     mayAdminister: false,
+    mayChangePrivacy: false,
     mayModerate: false,
     mayPicture: false,
+    mayPin: false,
     ownerId: null,
     membersMayEdit: false,
     membersMayInvite: false,
     mayInvite: false,
     membersMayMention: true,
+    membersMaySend: true,
+    maySend: true,
+    advancedPrivacy: false,
     mayMentionRoom: false,
     slowmode: 0,
     userLimit: 0,

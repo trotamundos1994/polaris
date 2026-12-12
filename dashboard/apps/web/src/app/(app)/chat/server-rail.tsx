@@ -13,17 +13,17 @@
  * they behave like - a place you go, holding conversations - even though they
  * belong to no space at all.
  *
- * A space is drawn as its initials in its own colour rather than an icon nobody
- * chose. Two spaces with the same initials are told apart by the colour, and
+ * A space is drawn as its initials in its own color rather than an icon nobody
+ * chose. Two spaces with the same initials are told apart by the color, and
  * neither needs anybody to have uploaded anything.
  *
- * The colour is a tint rather than a fill: the tile keeps the border and the
- * card surface every other panel in Polaris has, and the space's colour is spent
+ * The color is a tint rather than a fill: the tile keeps the border and the
+ * card surface every other panel in Polaris has, and the space's color is spent
  * on the letters and the edge. A column of six saturated squares is the one
  * thing on the screen shouting, and it is furniture - the same reason the token
  * file keeps the violet for the few places that earn it. It also means a space
- * whose colour somebody set to a pale yellow is still readable, which a block of
- * that colour with white letters on it is not.
+ * whose color somebody set to a pale yellow is still readable, which a block of
+ * that color with white letters on it is not.
  */
 
 import { useChat } from "./chat-context";
@@ -37,21 +37,25 @@ import * as core from "@polaris/core";
 import { leaveSpaceAction, setSpaceNotifyAction } from "./actions";
 import { BansDialog } from "./bans-dialog";
 import { InviteDialog } from "./invite-dialog";
-import { chatAvatarUrl } from "@/lib/avatar-url";
+import { SpacePicture, spaceColor, spaceInitials } from "./space-face";
 import { NewSpaceDialog } from "./new-space-dialog";
 import { ChatPictureDialog } from "./picture-dialog";
 import { NewChannelDialog } from "./new-channel-dialog";
 import { NotifyOptions } from "./notify-menu";
 import type { MenuParts } from "./mute-menu";
+import { spaceEmojiHref } from "./space-emoji";
 import type { ChatSpaceView } from "@/lib/chat/chat-service";
 import { ShareDialog } from "@/components/access/share-dialog";
+import * as conversationList from "@/lib/chat/conversation-list";
 import {
     Ban,
     Hash,
     Image as ImageIcon,
     LogOut,
     MessageSquare,
+    Music2,
     Plus,
+    Smile,
     UserPlus,
     Users
 } from "lucide-react";
@@ -77,18 +81,13 @@ const CONTEXT_PARTS: MenuParts = {
     SubContent: ContextMenuSubContent
 };
 
-/** A stored colour as `#rrggbb`, or null when it is not one this can draw with.
- *  The column is a free string, so a space could hold anything at all. */
-function hex(color: string | undefined): string | null {
-    if (!color) return null;
-    const trimmed = color.trim();
-    const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(trimmed);
-    if (short)
-        return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
-    return /^#[0-9a-f]{6}$/i.test(trimmed) ? trimmed.toLowerCase() : null;
-}
-
-export function ServerRail() {
+export function ServerRail({
+    browse = false
+}: {
+    /** The phone's Servers tab: picking a space shows its channels rather than
+     *  opening one, and direct messages are a tab of their own, not a pill. */
+    browse?: boolean;
+} = {}) {
     const t = useTranslations("chat");
     const router = useRouter();
     const { spaces, channels, activeSpaceId, setActiveSpaceId, refresh, may } = useChat();
@@ -147,6 +146,7 @@ export function ServerRail() {
      */
     const openSpace = (spaceId: string | null): void => {
         setActiveSpaceId(spaceId);
+        if (browse) return;
         const inSpace = channels.filter(
             (channel) =>
                 channel.spaceId === spaceId && !channel.archived && channel.kind !== "voice"
@@ -157,9 +157,7 @@ export function ServerRail() {
             // A space has an order somebody arranged; the people you talk to have
             // none but "who spoke last", which is what the list beside this shows.
             (spaceId === null
-                ? [...inSpace].sort((left, right) =>
-                      (right.lastMessageAt ?? "").localeCompare(left.lastMessageAt ?? "")
-                  )[0]
+                ? [...inSpace].sort(conversationList.byActivity)[0]
                 : inSpace[0]);
         router.push(target ? `/chat/c/${target.id}` : "/chat");
     };
@@ -177,19 +175,26 @@ export function ServerRail() {
     }, [channels]);
 
     return (
-        <div className="flex h-full w-14 shrink-0 flex-col items-center gap-1.5 border-r border-border bg-surface py-2">
-            <Pill
-                label={t("serverRail.directMessages")}
-                active={activeSpaceId === null}
-                unread={waiting.get(null) ?? 0}
-                onClick={() => openSpace(null)}
-            >
-                <MessageSquare className="size-4" />
-            </Pill>
+        <div className="flex h-full w-14 shrink-0 flex-col items-center gap-1.5 border-e border-border bg-surface py-2">
+            {browse ? null : (
+                <>
+                    <Pill
+                        label={t("serverRail.directMessages")}
+                        active={activeSpaceId === null}
+                        unread={waiting.get(null) ?? 0}
+                        onClick={() => openSpace(null)}
+                    >
+                        <MessageSquare className="size-4 shrink-0" />
+                    </Pill>
 
-            <span className="h-px w-6 shrink-0 bg-border" />
+                    <span className="h-px w-6 shrink-0 bg-border" />
+                </>
+            )}
 
-            <div className="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto overscroll-contain no-scrollbar">
+            {/* The whole width of the rail, and a little room above and below:
+                a scrolling box clips on both axes, and sized to its pills it
+                cut off the unread count that hangs past each one's corner. */}
+            <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto overscroll-contain py-0.5 no-scrollbar">
                 {spaces.map((space) => (
                     <SpaceMenu
                         key={space.id}
@@ -202,6 +207,8 @@ export function ServerRail() {
                         onBans={() => setShowingBans(space)}
                         onShare={() => setSharing(space)}
                         onPicture={() => setPicturing(space)}
+                        onEmoji={() => router.push(spaceEmojiHref(space.id))}
+                        onSoundboard={() => router.push(`/chat/s/${space.id}/soundboard`)}
                         onLeave={() => setLeaving(space)}
                         onNotify={(level) => void setNotify(space.id, level)}
                     >
@@ -209,10 +216,10 @@ export function ServerRail() {
                             label={space.name}
                             active={activeSpaceId === space.id}
                             unread={waiting.get(space.id) ?? 0}
-                            color={hex(space.color)}
+                            color={spaceColor(space.color)}
                             onClick={() => openSpace(space.id)}
                         >
-                            {initials(space)}
+                            {spaceInitials(space)}
                             <SpacePicture spaceId={space.id} />
                         </Pill>
                     </SpaceMenu>
@@ -292,7 +299,7 @@ export function ServerRail() {
                     kind="space"
                     id={picturing.id}
                     name={picturing.name}
-                    color={hex(picturing.color)}
+                    color={spaceColor(picturing.color)}
                     // The tile is drawn from one URL that nothing on screen will
                     // ask for again by itself. The new bytes are already in the
                     // browser, so this is a redraw rather than a round trip.
@@ -300,28 +307,6 @@ export function ServerRail() {
                 />
             )}
         </div>
-    );
-}
-
-/**
- * The picture whoever runs the space put on it, over its initials.
- *
- * Nothing here knows whether there is one: the route answers a transparent pixel
- * when there is not, and the letters underneath show straight through it. So the
- * common case draws no request-shaped hole and needs no query to decide what to
- * render.
- */
-function SpacePicture({ spaceId }: { spaceId: string }) {
-    const [failed, setFailed] = useState(false);
-    if (failed) return null;
-    return (
-        // eslint-disable-next-line @next/next/no-img-element -- one small image per space, no loader wanted
-        <img
-            src={chatAvatarUrl("space", spaceId)}
-            alt=""
-            onError={() => setFailed(true)}
-            className="absolute inset-0 size-full object-cover"
-        />
     );
 }
 
@@ -346,7 +331,7 @@ const Pill = forwardRef<
         label: string;
         active: boolean;
         unread: number;
-        /** The space's own colour as `#rrggbb`, already checked. Direct messages
+        /** The space's own color as `#rrggbb`, already checked. Direct messages
          *  have none: they are not a space and borrow no identity. */
         color?: string | null;
         onClick: () => void;
@@ -358,7 +343,7 @@ const Pill = forwardRef<
             <span
                 aria-hidden="true"
                 className={cn(
-                    "absolute -left-2 w-1 rounded-r-full bg-foreground transition-all duration-fast",
+                    "absolute -start-2 w-1 rounded-e-full bg-foreground transition-all duration-fast",
                     active ? "h-6" : unread > 0 ? "h-2" : "h-0"
                 )}
             />
@@ -370,9 +355,9 @@ const Pill = forwardRef<
                 title={label}
                 style={
                     color
-                        ? // Two alphas of the space's own colour, over the card
+                        ? // Two alphas of the space's own color, over the card
                           // it would otherwise be. Hex rather than a token, so
-                          // it stays the colour somebody chose in both themes.
+                          // it stays the color somebody chose in both themes.
                           { backgroundColor: `${color}1f`, borderColor: `${color}66`, color }
                         : undefined
                 }
@@ -392,7 +377,7 @@ const Pill = forwardRef<
                 {children}
             </button>
             {unread > 0 && (
-                <span className="pointer-events-none absolute -bottom-0.5 -right-1 rounded-full bg-primary px-1 text-[0.625rem] font-medium leading-4 text-primary-foreground">
+                <span className="pointer-events-none absolute -bottom-0.5 -end-1 rounded-full bg-primary px-1 text-[0.625rem] font-medium leading-4 text-primary-foreground">
                     {unread > 98 ? "99+" : unread}
                 </span>
             )}
@@ -419,6 +404,8 @@ function SpaceMenu({
     onNewChannel,
     onInvite,
     onPicture,
+    onEmoji,
+    onSoundboard,
     onBans,
     onShare,
     onLeave,
@@ -429,6 +416,10 @@ function SpaceMenu({
     onNewChannel: () => void;
     onInvite: () => void;
     onPicture: () => void;
+    /** The space's own emoji, on their page. */
+    onEmoji: () => void;
+    /** The space's soundboard, on its page. */
+    onSoundboard: () => void;
     onBans: () => void;
     /** Hand the whole space to a team or a role. */
     onShare: () => void;
@@ -438,7 +429,7 @@ function SpaceMenu({
 }) {
     const t = useTranslations("chat");
     const administers = space.access !== "member";
-    const mayInvite = administers || space.visibility !== "private";
+    const mayInvite = core.spaceInviteAllowed(space.access, space.visibility);
     // Leaving is only real where the roster is what lets somebody in. An
     // internal space is reachable by everybody who can see its owner, so
     // deleting a membership row there would take nothing away and the space
@@ -479,6 +470,18 @@ function SpaceMenu({
                         {t("serverRail.spacePicture")}
                     </ContextMenuItem>
                 )}
+                {administers && (
+                    <ContextMenuItem onSelect={onEmoji}>
+                        <Smile className="size-3.5" />
+                        {t("serverRail.emoji")}
+                    </ContextMenuItem>
+                )}
+                {administers && (
+                    <ContextMenuItem onSelect={onSoundboard}>
+                        <Music2 className="size-3.5" />
+                        {t("serverRail.soundboard")}
+                    </ContextMenuItem>
+                )}
                 {/* The one moderation decision that never ends on its own and
                     reminds nobody it was made. Without a list, letting somebody
                     back in means remembering a name nobody has seen for six
@@ -510,12 +513,4 @@ function SpaceMenu({
             </ContextMenuContent>
         </ContextMenu>
     );
-}
-
-/** Up to two letters, taken from the words of the name. */
-function initials(space: ChatSpaceView): string {
-    const words = space.name.trim().split(/\s+/).filter(Boolean);
-    if (words.length === 0) return "?";
-    if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
-    return `${words[0]![0]}${words[1]![0]}`.toUpperCase();
 }

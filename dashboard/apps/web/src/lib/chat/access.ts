@@ -28,16 +28,24 @@
  */
 
 import { can } from "@polaris/auth";
-import { prisma } from "@polaris/db";
+import { prisma, type Prisma } from "@polaris/db";
 import * as core from "@polaris/core";
 import { groupOwnerId } from "./ownership";
+import { serviceKind, serviceReaches, type ServiceKind } from "./service-members";
 import { memberOrgIds } from "@/lib/orgs/org-service";
 import { currentChatOrgId, orgChatPeople } from "./isolation";
-import { findPeople, type FoundPeople } from "@/lib/people-search";
+import { findPeople, SHORTEST_SEARCH, type FoundPeople } from "@/lib/people-search";
+import { blockedBetween } from "@/lib/blocks";
 import { spokenWait } from "./durations";
 import { chatText, type ChatText } from "./text";
 import type { NamespaceKey } from "@/lib/i18n/types";
-import { grantedCapability, grantedSubjects } from "@/lib/access/grants";
+import {
+    grantHolders,
+    grantedCapabilities,
+    grantedCapability,
+    grantedSubjects,
+    type HeldOrgRole
+} from "@/lib/access/grants";
 
 /** The caller, as the action layer resolved them. */
 export interface ChatActor {
@@ -90,6 +98,41 @@ export class ChatRuleError extends ChatAccessError {
     }
 }
 
+/** The space as the standing rule reads it. */
+interface StandingSpace {
+    readonly ownerId: string;
+    readonly orgId: string | null;
+    readonly visibility: string;
+}
+
+/** What is known about one person when their standing is decided. */
+interface StandingFacts {
+    /** Their role on the member list, or null when they are not on it. */
+    readonly memberRole: string | null;
+    /** Whether they read the organization that owns the space. */
+    readonly inOrg: boolean;
+    /** The strongest grant over the space they hold, or "". */
+    readonly granted: string;
+}
+
+/**
+ * The one rule for a person's standing in a space, in the order it is asked:
+ * the owner, the member list, an internal space's organization, a grant. Both
+ * `spaceAccess` and `spaceStandings` decide through it, so one person asked
+ * about alone and in a batch cannot come back different.
+ */
+function standingIn(
+    space: StandingSpace,
+    userId: string,
+    facts: StandingFacts
+): ChatSpaceAccess | null {
+    if (space.ownerId === userId) return "owner";
+    if (facts.memberRole) return facts.memberRole === "admin" ? "admin" : "member";
+    if (space.visibility === "internal" && (!space.orgId || facts.inOrg)) return "member";
+    if (facts.granted === "admin") return "admin";
+    return facts.granted === "member" ? "member" : null;
+}
+
 /**
  * What this actor may do in this space, or null when it is not theirs to reach.
  *
@@ -111,20 +154,101 @@ export async function spaceAccess(
         where: { spaceId_userId: { spaceId, userId: actor.id } },
         select: { role: true }
     });
-    if (membership) return membership.role === "admin" ? "admin" : "member";
-
-    if (space.visibility === "internal") {
-        if (!space.orgId) return "member";
-        const orgs = await memberOrgIds(actor.id);
-        if (orgs.includes(space.orgId)) return "member";
+    const facts = { memberRole: membership?.role ?? null, inOrg: false, granted: "" };
+    if (!facts.memberRole && space.visibility === "internal" && space.orgId) {
+        facts.inOrg = (await memberOrgIds(actor.id)).includes(space.orgId);
     }
+    const ordinary = standingIn(space, actor.id, facts);
+    if (ordinary) return ordinary;
 
     // Handed to a team or to a role rather than to a person. Asked last: it is
     // one more query, and everybody who reaches a space the ordinary way has
     // already been answered above.
-    const granted = await grantedCapability(actor.id, "chat.space", spaceId);
-    if (granted === "admin") return "admin";
-    return granted === "member" ? "member" : null;
+    facts.granted = await grantedCapability(actor.id, "chat.space", spaceId);
+    return standingIn(space, actor.id, facts);
+}
+
+/**
+ * `spaceAccess` for many people at once, by the same rule: the member list,
+ * the organization's roster and the grants are each read once for the batch
+ * rather than once per person, and only for whoever is still unanswered. A
+ * person the space does not reach maps to null; an unknown space maps everyone
+ * to null.
+ */
+export async function spaceStandings(
+    spaceId: string,
+    userIds: readonly string[]
+): Promise<Map<string, ChatSpaceAccess | null>> {
+    const ids = [...new Set(userIds)];
+    const standings = new Map<string, ChatSpaceAccess | null>(ids.map((id) => [id, null]));
+    if (ids.length === 0) return standings;
+    const space = await prisma.chatSpace.findUnique({
+        where: { id: spaceId },
+        select: { ownerId: true, orgId: true, visibility: true, org: { select: { ownerId: true } } }
+    });
+    if (!space) return standings;
+
+    const members = await prisma.chatSpaceMember.findMany({
+        where: { spaceId, userId: { in: ids.filter((id) => id !== space.ownerId) } },
+        select: { userId: true, role: true }
+    });
+    const memberRole = new Map(members.map((row) => [row.userId, row.role]));
+
+    let held: Promise<(HeldOrgRole & { readonly restricted: boolean })[]> | null = null;
+    const memberships = () =>
+        (held ??= prisma.organizationMember.findMany({
+            where: { userId: { in: ids } },
+            select: { userId: true, orgId: true, role: true, restricted: true }
+        }));
+    const needsOrg = space.visibility === "internal" && Boolean(space.orgId);
+    const inOrg = new Set<string>();
+    if (needsOrg && ids.some((id) => id !== space.ownerId && !memberRole.has(id))) {
+        if (space.org?.ownerId) inOrg.add(space.org.ownerId);
+        for (const row of await memberships()) {
+            if (row.orgId === space.orgId && !row.restricted) inOrg.add(row.userId);
+        }
+    }
+
+    const facts = (id: string, granted = ""): StandingFacts => ({
+        memberRole: memberRole.get(id) ?? null,
+        inOrg: inOrg.has(id),
+        granted
+    });
+    const unanswered: string[] = [];
+    for (const id of ids) {
+        const standing = standingIn(space, id, facts(id));
+        standings.set(id, standing);
+        if (!standing) unanswered.push(id);
+    }
+    if (unanswered.length === 0) return standings;
+
+    // The grants last, as `spaceAccess` asks them: one query for the space's,
+    // and the teams and roles of the unanswered only when there are any.
+    const granted = await grantedCapabilities(unanswered, "chat.space", spaceId, memberships);
+    for (const id of unanswered)
+        standings.set(id, standingIn(space, id, facts(id, granted.get(id))));
+    return standings;
+}
+
+/**
+ * Everybody who runs this space besides its owner: the administrators on the
+ * member list and whoever a grant makes one, judged by `spaceStandings` so a
+ * grant out of its hours does not count. Bounded.
+ */
+export async function spaceAdminIds(spaceId: string, limit = 1_000): Promise<string[]> {
+    const [listed, granted] = await Promise.all([
+        prisma.chatSpaceMember.findMany({
+            where: { spaceId, role: "admin" },
+            take: limit,
+            select: { userId: true }
+        }),
+        grantHolders("chat.space", spaceId, "admin", limit)
+    ]);
+    const standings = await spaceStandings(spaceId, [
+        ...listed.map((row) => row.userId),
+        ...granted
+    ]);
+    return [...standings].filter(([, standing]) => standing === "admin").map(([id]) => id);
 }
 
 /** The same, refused loudly. */
@@ -163,6 +287,13 @@ export interface ChannelAccess {
      * for ten minutes is a lie that makes them go and ask somebody about it.
      */
     readonly mutedUntil: Date | null;
+    /**
+     * Whether posting here is closed to them because only whoever runs it may
+     * post: a group whose owner turned sending off, or an announcement channel
+     * in a space. Kept apart from `mayPost` because reacting and voting stay
+     * open, and because it is refused with its own sentence.
+     */
+    readonly adminsOnly: boolean;
     /** Whether they may rename it, set the topic, or add people. */
     readonly mayAdminister: boolean;
     /**
@@ -180,6 +311,32 @@ export interface ChannelAccess {
 }
 
 /**
+ * A member the server runs (`service-members.ts`), in a conversation that put it
+ * there. It reads and posts like a member and administers nothing; an archived
+ * conversation is closed to it as to anybody.
+ */
+async function serviceAccess(service: ServiceKind, channelId: string): Promise<ChannelAccess | null> {
+    const channel = await prisma.chatChannel.findUnique({
+        where: { id: channelId },
+        select: { id: true, kind: true, spaceId: true, archived: true, space: { select: { archived: true } } }
+    });
+    if (!channel || !(await serviceReaches(service, channelId))) return null;
+    return {
+        channelId: channel.id,
+        spaceId: channel.spaceId,
+        kind: channel.kind,
+        archived: channel.archived,
+        member: false,
+        // The game bridge only reads what a game shows; it never writes here.
+        mayPost: service !== "game" && !channel.archived && !(channel.space?.archived ?? false),
+        mutedUntil: null,
+        adminsOnly: false,
+        mayAdminister: false,
+        mayModerate: false
+    };
+}
+
+/**
  * Resolve one channel for one reader, or null when they cannot reach it.
  *
  * A direct message and a private channel are reached one way only: a membership
@@ -191,6 +348,8 @@ export async function channelAccess(
     actor: ChatActor,
     channelId: string
 ): Promise<ChannelAccess | null> {
+    const service = serviceKind(actor.id);
+    if (service) return serviceAccess(service, channelId);
     const channel = await prisma.chatChannel.findUnique({
         where: { id: channelId },
         select: {
@@ -201,6 +360,7 @@ export async function channelAccess(
             createdById: true,
             private: true,
             archived: true,
+            membersMaySend: true,
             space: { select: { archived: true } }
         }
     });
@@ -242,6 +402,7 @@ export async function channelAccess(
             member: true,
             mayPost: live && !quiet,
             mutedUntil: quiet ? mutedUntil : null,
+            adminsOnly: sendClosed(channel, actor.id, false),
             mayAdminister: false,
             mayModerate: channel.kind === "group" && groupOwnerId(channel) === actor.id
         };
@@ -281,9 +442,93 @@ export async function channelAccess(
         // a moderator who cannot answer cannot moderate.
         mayPost: live && (!quiet || admin),
         mutedUntil: quiet && !admin ? mutedUntil : null,
+        adminsOnly: sendClosed(channel, actor.id, admin),
         mayAdminister: admin,
         mayModerate: admin
     };
+}
+
+/** A channel somebody can open, as much of it as a read mark needs. */
+export interface ReachableChannel {
+    readonly channelId: string;
+    readonly spaceId: string | null;
+    readonly kind: string;
+}
+
+/**
+ * Which of these channels the actor can open: the answer `channelAccess` gives
+ * each one, for a batch ("mark all read" on a heading of up to
+ * `MAX_CHAT_RECEIPTS` conversations) in a bounded number of queries instead of
+ * three or more per channel.
+ *
+ * The channels and the actor's rows on them are read once, and each distinct
+ * space's standing once (`spaceAccess`). A direct message or group is reached by
+ * its row; a channel in a space the actor reaches, by the space unless it is
+ * private and they have no row. Only what is left - an answer that turns on a
+ * grant naming the channel itself - is asked about alone, through
+ * `channelAccess`, so the rule stays in one place.
+ */
+export async function reachableChannels(
+    actor: ChatActor,
+    channelIds: readonly string[]
+): Promise<Map<string, ReachableChannel>> {
+    const ids = [...new Set(channelIds)];
+    const reached = new Map<string, ReachableChannel>();
+    if (ids.length === 0) return reached;
+    const [channels, rows] = await Promise.all([
+        prisma.chatChannel.findMany({
+            where: { id: { in: ids } },
+            select: { id: true, kind: true, spaceId: true, private: true }
+        }),
+        prisma.chatChannelMember.findMany({
+            where: { userId: actor.id, channelId: { in: ids } },
+            select: { channelId: true }
+        })
+    ]);
+    const member = new Set(rows.map((row) => row.channelId));
+    const spaceIds = [
+        ...new Set(channels.flatMap((channel) => (channel.spaceId ? [channel.spaceId] : [])))
+    ];
+    const standings = new Map(
+        await Promise.all(
+            spaceIds.map(async (spaceId) => [spaceId, await spaceAccess(actor, spaceId)] as const)
+        )
+    );
+    for (const channel of channels) {
+        const view = { channelId: channel.id, spaceId: channel.spaceId, kind: channel.kind };
+        const reachedOrdinarily = channel.spaceId
+            ? Boolean(standings.get(channel.spaceId)) && (!channel.private || member.has(channel.id))
+            : member.has(channel.id);
+        // A direct message or group has nothing past its row to ask about.
+        if (reachedOrdinarily || (channel.spaceId && (await channelAccess(actor, channel.id))))
+            reached.set(channel.id, view);
+    }
+    return reached;
+}
+
+/**
+ * Whether only whoever runs a conversation may post in it and this actor is
+ * not them. A group is run by its owner; a space channel by its administrators.
+ * A direct message has nobody over it, so it is never closed.
+ *
+ * Asked by the send path and by the screen that draws the composer, so the two
+ * cannot disagree.
+ */
+export function sendClosed(
+    channel: {
+        readonly kind: string;
+        readonly spaceId: string | null;
+        readonly ownerId: string | null;
+        readonly createdById?: string | null;
+        readonly membersMaySend: boolean;
+    },
+    actorId: string,
+    administers: boolean
+): boolean {
+    if (channel.membersMaySend !== false) return false;
+    if (channel.spaceId) return !administers;
+    if (channel.kind !== "group") return false;
+    return groupOwnerId(channel) !== actorId;
 }
 
 /** The later of two moments, either of which may be absent. */
@@ -300,9 +545,16 @@ export async function requireChannel(actor: ChatActor, channelId: string): Promi
     return access;
 }
 
-/** The same again, for a write. Says which of the two reasons refused it, since
- *  "you are not in it" and "it is archived" call for different next steps. */
-export async function requirePostable(actor: ChatActor, channelId: string): Promise<ChannelAccess> {
+/** The same again, for a write. Says which of the reasons refused it, since
+ *  "you are not in it" and "it is archived" call for different next steps.
+ *
+ *  `reacting` is a reaction or a poll vote: those stay open where only whoever
+ *  runs the conversation may post, the same as WhatsApp's announcement groups. */
+export async function requirePostable(
+    actor: ChatActor,
+    channelId: string,
+    options: { readonly reacting?: boolean } = {}
+): Promise<ChannelAccess> {
     const access = await requireChannel(actor, channelId);
     if (access.mutedUntil) {
         // Said as a wait rather than as a timestamp. Somebody who has just been
@@ -312,6 +564,9 @@ export async function requirePostable(actor: ChatActor, channelId: string): Prom
         throw new ChatAccessError({ key: "errors.timedOut", params: { wait: spokenWait(left) } });
     }
     if (!access.mayPost) throw new ChatAccessError({ key: "errors.conversationArchived" });
+    if (access.adminsOnly && !options.reacting) {
+        throw new ChatAccessError({ key: "errors.onlyAdminsSend" });
+    }
     return access;
 }
 
@@ -356,6 +611,32 @@ export async function reachableChannelIds(actor: ChatActor): Promise<Set<string>
 }
 
 /**
+ * The channels a membership row still opens, as a where clause.
+ *
+ * A row on its own is the whole answer only for a direct message or a group.
+ * In a space it is not: reading a public channel leaves one behind, and it
+ * outlives the space turning private or its organization being left - so a row
+ * in a space counts only while the space is reachable or the room itself was
+ * granted, the same two ways `channelAccess` lets it through. Asked in the
+ * query, so a room that refuses to open is never read, listed or counted.
+ */
+export function membershipReach(
+    channelIds: readonly string[],
+    spaces: ReadonlySet<string>,
+    granted: Iterable<string>
+): Prisma.ChatChannelWhereInput {
+    const rooms = [...granted];
+    return {
+        id: { in: [...channelIds] },
+        OR: [
+            { spaceId: null },
+            ...(spaces.size ? [{ spaceId: { in: [...spaces] } }] : []),
+            ...(rooms.length ? [{ id: { in: rooms } }] : [])
+        ]
+    };
+}
+
+/**
  * Which of these accounts can be talked to at all.
  *
  * Somebody whose `chat.use` has been taken away does not have the app: no rail,
@@ -391,15 +672,60 @@ export async function searchForConversation(
     query: string,
     limit = 8
 ): Promise<FoundPeople> {
+    const reachable = await conversationReach(actor);
+    return findPeople(actor, query, { reachableOnly: true, reachable, limit });
+}
+
+/**
+ * The searcher themself, when what they typed names them - every people search
+ * leaves its own searcher out, and this is the way back to the conversation
+ * with yourself, which no longer holds a fixed place on the rail.
+ */
+export async function selfMatching(
+    actor: ChatActor,
+    query: string
+): Promise<{ id: string; name: string } | null> {
+    const term = query.trim().replace(/^@/, "").toLowerCase();
+    if (term.length < SHORTEST_SEARCH) return null;
+    const me = await prisma.user.findUnique({
+        where: { id: actor.id },
+        select: { name: true, username: true }
+    });
+    if (!me) return null;
+    const named = [me.name, me.username].some((text) => text?.toLowerCase().includes(term));
+    if (!named) return null;
+    return { id: actor.id, name: me.name || (me.username ? `@${me.username}` : "") };
+}
+
+/**
+ * Which of these accounts this one could open a direct message with, for a
+ * list that is not a search: the same reach `searchForConversation` applies,
+ * and no block in either direction - what `findPeople` leaves out of a search.
+ */
+export async function directReachable(
+    actor: ChatActor,
+    userIds: readonly string[]
+): Promise<Set<string>> {
+    const [reachable, blocked] = await Promise.all([
+        conversationReach(actor),
+        blockedBetween(actor.id, userIds)
+    ]);
+    return reachable(userIds.filter((id) => id !== actor.id && !blocked.has(id)));
+}
+
+/** `chat.use`, narrowed to the organization's own people while its chat is the
+ *  one in use. */
+async function conversationReach(
+    actor: ChatActor
+): Promise<(userIds: readonly string[]) => Promise<Set<string>>> {
     const orgId = await currentChatOrgId(actor.id);
     const roster = orgId ? await orgChatPeople(orgId) : null;
-    const reachable = roster
+    return roster
         ? async (userIds: readonly string[]) => {
               const allowed = await messageable(userIds);
               return new Set([...allowed].filter((id) => roster.has(id)));
           }
         : messageable;
-    return findPeople(actor, query, { reachableOnly: true, reachable, limit });
 }
 
 /**
@@ -454,6 +780,88 @@ export async function conversationAudience(
     return [...new Set(ids)];
 }
 
+/** Who a conversation reaches, as the pieces its audience is made of - the
+ *  space when the channel is open to all of it, the space's owner, and the
+ *  channel's own rows - rather than as the list of every one of them. */
+interface AudienceParts {
+    readonly spaceId: string | null;
+    readonly ownerId: string | null;
+    readonly channelId: string;
+}
+
+async function audienceParts(actor: ChatActor, channelId: string): Promise<AudienceParts | null> {
+    const access = await channelAccess(actor, channelId);
+    if (!access) return null;
+    const open = access.spaceId ? !(await isPrivate(channelId)) : false;
+    const space =
+        open && access.spaceId
+            ? await prisma.chatSpace.findUnique({
+                  where: { id: access.spaceId },
+                  select: { ownerId: true }
+              })
+            : null;
+    return { spaceId: open ? access.spaceId : null, ownerId: space?.ownerId ?? null, channelId };
+}
+
+/**
+ * `conversationAudience` as a filter on people instead of a list of them, for
+ * a query that also has its own `take`: membership becomes an EXISTS the
+ * database answers with the (spaceId, userId) and (channelId, userId) indexes,
+ * so naming somebody in a room of a million never loads the million. Null when
+ * this account cannot reach the conversation, as `conversationAudience`.
+ */
+export async function conversationAudienceWhere(
+    actor: ChatActor,
+    channelId: string
+): Promise<Prisma.UserWhereInput | null> {
+    const parts = await audienceParts(actor, channelId);
+    if (!parts) return null;
+    return {
+        OR: [
+            ...(parts.spaceId ? [{ chatSpaceMemberships: { some: { spaceId: parts.spaceId } } }] : []),
+            ...(parts.ownerId ? [{ id: parts.ownerId }] : []),
+            { chatChannelMemberships: { some: { channelId: parts.channelId } } }
+        ]
+    };
+}
+
+/**
+ * One page of `conversationAudience`, in id order after `after`, read with a
+ * keyset in the database rather than by loading the whole list and slicing it
+ * - which made walking a large room page by page quadratic. The space's rows
+ * and the channel's rows are each read up to `take` past the cursor and merged,
+ * which is exactly the first `take` of their union.
+ */
+export async function conversationAudiencePage(
+    actor: ChatActor,
+    channelId: string,
+    after: string | null | undefined,
+    take: number
+): Promise<string[] | null> {
+    const parts = await audienceParts(actor, channelId);
+    if (!parts) return null;
+    const past = after ? { userId: { gt: after } } : {};
+    const [inSpace, inChannel] = await Promise.all([
+        parts.spaceId
+            ? prisma.chatSpaceMember.findMany({
+                  where: { spaceId: parts.spaceId, ...past },
+                  orderBy: { userId: "asc" },
+                  select: { userId: true },
+                  take
+              })
+            : [],
+        prisma.chatChannelMember.findMany({
+            where: { channelId, ...past },
+            orderBy: { userId: "asc" },
+            select: { userId: true },
+            take
+        })
+    ]);
+    const ids = new Set([...inSpace, ...inChannel].map((row) => row.userId));
+    if (parts.ownerId && (!after || parts.ownerId > after)) ids.add(parts.ownerId);
+    return [...ids].sort().slice(0, take);
+}
+
 async function isPrivate(channelId: string): Promise<boolean> {
     const channel = await prisma.chatChannel.findUnique({
         where: { id: channelId },
@@ -493,6 +901,35 @@ export function picturesAllowed(
     // name and the picture answer to this: they are the two things a group looks
     // like, and splitting them would be two switches for one decision.
     return groupOwnerId(channel) === actorId || channel.membersMayEdit;
+}
+
+/**
+ * Whether this reader may pin a message for everybody in a conversation.
+ *
+ * WhatsApp's rule for the conversations it has, Discord's for the ones it has:
+ * either person in a direct message; in a group, the owner, and everybody else
+ * when the owner lets the group change how it looks (the same switch WhatsApp's
+ * "Edit group settings" is); in a space's channel, whoever runs it - Discord
+ * keeps pinning to the people who manage messages.
+ *
+ * One function, asked by the screen to decide what to offer and by the service
+ * to decide what to allow, so the two cannot drift apart.
+ */
+export function pinsAllowed(
+    channel: {
+        readonly kind: string;
+        readonly ownerId: string | null;
+        readonly createdById?: string | null;
+        readonly membersMayEdit: boolean;
+        readonly mayModerate: boolean;
+    },
+    actorId: string
+): boolean {
+    if (channel.kind === "dm") return true;
+    if (channel.kind === "group") {
+        return groupOwnerId(channel) === actorId || channel.membersMayEdit;
+    }
+    return channel.mayModerate;
 }
 
 /**
@@ -539,11 +976,24 @@ export function roomMentionsAllowed(
         readonly ownerId: string | null;
         readonly createdById?: string | null;
         readonly membersMayMention: boolean;
+        readonly spaceId?: string | null;
+        readonly space?: { readonly membersMayMentionEveryone: boolean } | null;
     },
-    actorId: string
+    actorId: string,
+    /** Whether the actor runs the space the channel is in. Only read for a
+     *  channel in a space. */
+    spaceAdmin = false
 ): boolean {
-    if (channel.kind !== "group") return true;
-    return groupOwnerId(channel) === actorId || channel.membersMayMention;
+    if (channel.kind === "group") return groupOwnerId(channel) === actorId || channel.membersMayMention;
+    // A channel in a space tells the whole space, so it is the space's admins'
+    // to use unless they handed it out - Discord's "Mention @everyone".
+    if (channel.spaceId && channel.space) return spaceAdmin || channel.space.membersMayMentionEveryone;
+    return true;
+}
+
+/** Whether a space standing runs the space, for `roomMentionsAllowed`. */
+export function runsSpace(standing: ChatSpaceAccess | null): boolean {
+    return standing === "owner" || standing === "admin";
 }
 
 export async function messageable(userIds: readonly string[]): Promise<Set<string>> {
@@ -561,13 +1011,22 @@ export async function reachableSpaceIds(actor: ChatActor): Promise<Set<string>> 
         memberOrgIds(actor.id),
         grantedSubjects(actor.id, "chat.space")
     ]);
+    return spacesReachedBy(actor, orgs, granted);
+}
+
+/** `reachableSpaceIds` with the organizations and space grants already read. */
+async function spacesReachedBy(
+    actor: ChatActor,
+    orgs: readonly string[],
+    granted: ReadonlyMap<string, string>
+): Promise<Set<string>> {
     const spaces = await prisma.chatSpace.findMany({
         where: {
             OR: [
                 { ownerId: actor.id },
                 { members: { some: { userId: actor.id } } },
                 { visibility: "internal", orgId: null },
-                ...(orgs.length ? [{ visibility: "internal", orgId: { in: orgs } }] : []),
+                ...(orgs.length ? [{ visibility: "internal", orgId: { in: [...orgs] } }] : []),
                 // Handed to a team or a role. The ids are resolved rather than
                 // joined, because a grant names its principal by kind and id and
                 // there is no relation for the database to walk.
@@ -577,4 +1036,128 @@ export async function reachableSpaceIds(actor: ChatActor): Promise<Set<string>> 
         select: { id: true }
     });
     return new Set(spaces.map((space) => space.id));
+}
+
+/** What decides which space channels somebody runs, read once for all of them. */
+export interface AdministeredFacts {
+    /** Every space they reach at all. */
+    readonly reachable: ReadonlySet<string>;
+    /** The spaces they own or administer. */
+    readonly adminSpaces: readonly string[];
+    /** The space channels they have a membership row in, and its role. */
+    readonly rooms: ReadonlyMap<string, string>;
+    /** The channels handed to them by a grant, and its strongest capability. */
+    readonly grantedRooms: ReadonlyMap<string, string>;
+}
+
+/**
+ * The space channels somebody runs, as a where clause: the same answer
+ * `channelAccess` gives as `mayAdminister`, for every channel at once.
+ *
+ * Three ways, each with the condition `channelAccess` puts on it: running the
+ * space runs its open rooms and the private ones they were let into; an
+ * administrator's row in a room counts while the room is still reachable; and a
+ * grant of the room counts where it is asked - when the space is out of reach
+ * or the room is private and they have no row in it. Null when there are none.
+ */
+export function administeredChannelsWhere(
+    facts: AdministeredFacts
+): Prisma.ChatChannelWhereInput | null {
+    const reachable = [...facts.reachable];
+    const member = [...facts.rooms.keys()];
+    const granted = [...facts.grantedRooms.keys()];
+    const adminRooms = [...facts.rooms].filter(([, role]) => role === "admin").map(([id]) => id);
+    const adminGranted = [...facts.grantedRooms]
+        .filter(([, capability]) => capability === "admin")
+        .map(([id]) => id);
+    const entered = [...member, ...granted];
+    const ways: Prisma.ChatChannelWhereInput[] = [
+        ...(facts.adminSpaces.length
+            ? [
+                  {
+                      spaceId: { in: [...facts.adminSpaces] },
+                      OR: [{ private: false }, ...(entered.length ? [{ id: { in: entered } }] : [])]
+                  }
+              ]
+            : []),
+        ...(adminRooms.length && (reachable.length || granted.length)
+            ? [
+                  {
+                      id: { in: adminRooms },
+                      OR: [
+                          ...(reachable.length ? [{ spaceId: { in: reachable } }] : []),
+                          ...(granted.length ? [{ id: { in: granted } }] : [])
+                      ]
+                  }
+              ]
+            : []),
+        ...(adminGranted.length
+            ? [
+                  {
+                      id: { in: adminGranted },
+                      OR: [
+                          { spaceId: { notIn: reachable } },
+                          { private: true, id: { notIn: member } }
+                      ]
+                  }
+              ]
+            : [])
+    ];
+    return ways.length ? { spaceId: { not: null }, OR: ways } : null;
+}
+
+/**
+ * The space channels this actor runs, as a where clause, read in a fixed number
+ * of queries however many there are. Null when they run none.
+ */
+export async function administeredChannels(
+    actor: ChatActor
+): Promise<Prisma.ChatChannelWhereInput | null> {
+    const [orgs, spaceGrants, grantedRooms, rows] = await Promise.all([
+        memberOrgIds(actor.id),
+        grantedSubjects(actor.id, "chat.space"),
+        grantedSubjects(actor.id, "chat.channel"),
+        prisma.chatChannelMember.findMany({
+            where: { userId: actor.id, channel: { spaceId: { not: null } } },
+            select: { channelId: true, role: true }
+        })
+    ]);
+    const adminGranted = [...spaceGrants]
+        .filter(([, capability]) => capability === "admin")
+        .map(([id]) => id);
+    const [reachable, candidates] = await Promise.all([
+        spacesReachedBy(actor, orgs, spaceGrants),
+        prisma.chatSpace.findMany({
+            where: {
+                OR: [
+                    { ownerId: actor.id },
+                    { members: { some: { userId: actor.id, role: "admin" } } },
+                    ...(adminGranted.length ? [{ id: { in: adminGranted } }] : [])
+                ]
+            },
+            select: {
+                id: true,
+                ownerId: true,
+                orgId: true,
+                visibility: true,
+                members: { where: { userId: actor.id }, select: { role: true }, take: 1 }
+            }
+        })
+    ]);
+    const adminSpaces = candidates
+        .filter((space) => {
+            const standing = standingIn(space, actor.id, {
+                memberRole: space.members[0]?.role ?? null,
+                inOrg: space.orgId !== null && orgs.includes(space.orgId),
+                granted: spaceGrants.get(space.id) ?? ""
+            });
+            return standing === "owner" || standing === "admin";
+        })
+        .map((space) => space.id);
+    return administeredChannelsWhere({
+        reachable,
+        adminSpaces,
+        rooms: new Map(rows.map((row) => [row.channelId, row.role])),
+        grantedRooms
+    });
 }

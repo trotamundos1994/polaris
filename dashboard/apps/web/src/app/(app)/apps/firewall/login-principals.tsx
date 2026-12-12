@@ -14,6 +14,10 @@
  * is right until somebody joins or leaves; a rule written about the group they are in
  * keeps being right, and that is the one an operator should fall into writing.
  *
+ * People are found by name rather than listed: the list was every account on the
+ * instance, which is both a directory nobody agreed to be in and a select that grows
+ * with the instance until it cannot be opened.
+ *
  * Each entry can carry a window - access that starts later, lapses, or both. It is
  * evaluated at the edge on every request, so an expiry takes effect when it says it
  * does rather than whenever the visitor's session happens to end.
@@ -21,36 +25,66 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { Input, Select, Skeleton } from "@polaris/ui";
+import { Select, Skeleton, DateInput } from "@polaris/ui";
 import { useDisplayFormat } from "@/components/display-format";
-import { listWafPrincipalsAction, type WafPrincipalOption } from "./actions";
-import { wafPrincipalGrantSchema, type WafPrincipalGrant } from "@polaris/core";
-import { ArrowUpRight, CalendarClock, Shield, TriangleAlert, User, UserMinus, Users, X } from "lucide-react";
+import { PeoplePicker, type PickedPerson } from "@/components/people-picker";
+import { findWafPeopleAction, listWafPrincipalsAction, type WafPrincipalOption } from "./actions";
+import { wafPrincipalGrantSchema, type WafPrincipalGrant, type WafScopeType } from "@polaris/core";
+import {
+    ArrowUpRight,
+    CalendarClock,
+    Shield,
+    TriangleAlert,
+    User,
+    UserMinus,
+    Users,
+    X
+} from "lucide-react";
 import { useTranslations } from "@/components/i18n/i18n-provider";
 import type { NamespaceKey, NamespaceTranslator } from "@/lib/i18n/types";
 
 /**
- * The directory, shared across mounts for a short while.
+ * The roles, groups and named entries, shared across mounts for a short while.
  *
  * Toggling the switch off and on remounts this, and so does moving between scopes -
  * neither of which changes who works here. One in-flight promise is reused rather than
- * refetched, and the answer is kept briefly so an operator narrowing several scopes in
- * a row pays for the read once.
+ * refetched for the same entries, and the answer is kept briefly so an operator
+ * narrowing several scopes in a row pays for the read once.
  */
 const CACHE_TTL_MS = 60_000;
-let cached: { at: number; promise: Promise<{ principals?: WafPrincipalOption[]; error?: string }> } | null = null;
+let cached: {
+    at: number;
+    key: string;
+    promise: Promise<{ principals?: WafPrincipalOption[]; error?: string }>;
+} | null = null;
 
-function loadPrincipals(): Promise<{ principals?: WafPrincipalOption[]; error?: string }> {
+function loadPrincipals(
+    scope: WafPrincipalScope,
+    named: string[]
+): Promise<{ principals?: WafPrincipalOption[]; error?: string }> {
     const now = Date.now();
-    if (cached && now - cached.at < CACHE_TTL_MS) return cached.promise;
-    const promise = listWafPrincipalsAction().then((result) => {
+    const key = `${scope.scopeType}:${scope.scopeId}|${[...named].sort().join(",")}`;
+    if (cached && cached.key === key && now - cached.at < CACHE_TTL_MS) return cached.promise;
+    const promise = listWafPrincipalsAction(scope).then((result) => {
         // A failed read must not be remembered, or a transient error would be the
         // answer for the next minute.
         if (result.error) cached = null;
         return result;
     });
-    cached = { at: now, promise };
+    cached = { at: now, key, promise };
     return promise;
+}
+
+/** The rule whose entries are being named. */
+export interface WafPrincipalScope {
+    scopeType: WafScopeType;
+    scopeId: string;
+}
+
+/** The people search, in the shape the picker asks for. */
+async function findPeople(query: string): Promise<{ results?: PickedPerson[] }> {
+    const found = await findWafPeopleAction(query);
+    return { results: found.results ?? [] };
 }
 
 const ICONS: Record<string, React.ReactNode> = {
@@ -82,38 +116,51 @@ export interface LoginPrincipalsPatch {
 }
 
 export function LoginPrincipals({
+    scope,
     admitted,
     refused,
     disabled,
+    copy,
     onChange
 }: {
+    scope: WafPrincipalScope;
     admitted: WafPrincipalGrant[];
     refused: WafPrincipalGrant[];
     disabled?: boolean;
+    /** What the admitted list says when empty and when filled, where it does not mean
+     *  what it means on a firewall rule (a private address, where empty is "members"). */
+    copy?: { admittedEmpty: string; admittedFilled: string };
     onChange: (patch: LoginPrincipalsPatch) => void;
 }) {
     const t = useTranslations("firewall");
     const [options, setOptions] = useState<WafPrincipalOption[] | null>(null);
     const [error, setError] = useState<string | null>(null);
 
+    // Read once for what the rule names when the panel opens. Somebody picked after
+    // that is already known by name - the search found them - so it is not asked again.
+    const [named] = useState(() => [...admitted, ...refused].map((grant) => grant.ref));
+    const { scopeType, scopeId } = scope;
     useEffect(() => {
         let active = true;
-        void loadPrincipals().then((result) => {
+        void loadPrincipals({ scopeType, scopeId }, named).then((result) => {
             if (!active) return;
-            setOptions(result.principals ?? []);
+            setOptions((held) => mergeOptions(result.principals ?? [], held ?? []));
             setError(result.error ?? null);
         });
         return () => {
             active = false;
         };
-    }, []);
+    }, [scopeType, scopeId, named]);
+
+    const learn = (option: WafPrincipalOption): void =>
+        setOptions((held) => mergeOptions(held ?? [], [option]));
 
     return (
         <div className="flex flex-col gap-4">
             <GrantList
                 title={t("principals.admitted")}
-                empty={t("principals.admittedEmpty")}
-                filled={t("principals.admittedFilled")}
+                empty={copy?.admittedEmpty ?? t("principals.admittedEmpty")}
+                filled={copy?.admittedFilled ?? t("principals.admittedFilled")}
                 addLabel={t("principals.admittedAdd")}
                 grants={admitted}
                 // Naming somebody in both lists is an operator contradicting themselves,
@@ -121,6 +168,8 @@ export function LoginPrincipals({
                 taken={refused}
                 options={options}
                 disabled={disabled}
+                findLabel={t("principals.findAdmitted")}
+                onFound={learn}
                 onChange={(loginAllowPrincipals) => onChange({ loginAllowPrincipals })}
             />
 
@@ -133,6 +182,8 @@ export function LoginPrincipals({
                 taken={admitted}
                 options={options}
                 disabled={disabled}
+                findLabel={t("principals.findRefused")}
+                onFound={learn}
                 tone="danger"
                 onChange={(loginDenyPrincipals) => onChange({ loginDenyPrincipals })}
             />
@@ -150,6 +201,16 @@ export function LoginPrincipals({
     );
 }
 
+/** Options with the later ones added, each ref once. */
+function mergeOptions(
+    base: WafPrincipalOption[],
+    more: WafPrincipalOption[]
+): WafPrincipalOption[] {
+    const merged = new Map(base.map((option) => [option.ref, option]));
+    for (const option of more) if (!merged.has(option.ref)) merged.set(option.ref, option);
+    return [...merged.values()];
+}
+
 /** One list of named principals with the window each is granted in. */
 function GrantList({
     title,
@@ -160,6 +221,8 @@ function GrantList({
     taken,
     options,
     disabled,
+    findLabel,
+    onFound,
     tone,
     onChange
 }: {
@@ -172,6 +235,10 @@ function GrantList({
     taken: WafPrincipalGrant[];
     options: WafPrincipalOption[] | null;
     disabled?: boolean;
+    /** What the people search is called, for a screen reader. */
+    findLabel: string;
+    /** Somebody the search found and this list now names, so their name is known. */
+    onFound: (option: WafPrincipalOption) => void;
     tone?: "danger";
     onChange: (next: WafPrincipalGrant[]) => void;
 }) {
@@ -181,7 +248,13 @@ function GrantList({
     const [scheduling, setScheduling] = useState<string | null>(null);
     const known = new Map((options ?? []).map((option) => [option.ref, option]));
     const spoken = new Set([...grants, ...taken].map((grant) => grant.ref));
-    const remaining = (options ?? []).filter((option) => !spoken.has(option.ref));
+    // People are found by the search below, never listed here.
+    const remaining = (options ?? []).filter(
+        (option) => option.type !== "user" && !spoken.has(option.ref)
+    );
+    const spokenPeople = [...spoken]
+        .filter((ref) => ref.startsWith("user:"))
+        .map((ref) => ref.slice(5));
 
     return (
         <div className="flex flex-col gap-2">
@@ -203,9 +276,13 @@ function GrantList({
                             disabled={disabled}
                             tone={tone}
                             open={scheduling === grant.ref}
-                            onToggleSchedule={() => setScheduling(scheduling === grant.ref ? null : grant.ref)}
+                            onToggleSchedule={() =>
+                                setScheduling(scheduling === grant.ref ? null : grant.ref)
+                            }
                             onChange={(next) =>
-                                onChange(grants.map((entry) => (entry.ref === grant.ref ? next : entry)))
+                                onChange(
+                                    grants.map((entry) => (entry.ref === grant.ref ? next : entry))
+                                )
                             }
                             onRemove={() => {
                                 setScheduling(null);
@@ -228,7 +305,11 @@ function GrantList({
                     value=""
                     aria-label={addLabel}
                     disabled={disabled || remaining.length === 0}
-                    placeholder={remaining.length === 0 ? t("principals.allNamed") : t("principals.addPlaceholder")}
+                    placeholder={
+                        remaining.length === 0
+                            ? t("principals.allNamed")
+                            : t("principals.addPlaceholder")
+                    }
                     onValueChange={(ref) => {
                         if (ref) onChange([...grants, { ref }]);
                     }}
@@ -239,10 +320,40 @@ function GrantList({
                         // name are still two different entries to read.
                         label: t("principals.option", {
                             name: option.label,
-                            kind: option.sublabel ?? t(`principals.types.${option.type}` as NamespaceKey<"firewall">)
+                            kind:
+                                option.sublabel ??
+                                t(`principals.types.${option.type}` as NamespaceKey<"firewall">)
                         })
                     }))}
                 />
+            )}
+
+            {disabled ? null : (
+                <div className="max-w-xs">
+                    <PeoplePicker
+                        picked={[]}
+                        exclude={spokenPeople}
+                        label={findLabel}
+                        search={findPeople}
+                        onChange={(picked) => {
+                            const added = picked.filter(
+                                (person) => !spoken.has(`user:${person.id}`)
+                            );
+                            if (added.length === 0) return;
+                            for (const person of added) {
+                                onFound({
+                                    ref: `user:${person.id}`,
+                                    type: "user",
+                                    label: person.name
+                                });
+                            }
+                            onChange([
+                                ...grants,
+                                ...added.map((person) => ({ ref: `user:${person.id}` }))
+                            ]);
+                        }}
+                    />
+                </div>
             )}
         </div>
     );
@@ -281,7 +392,11 @@ function GrantRow({
             <div className="flex items-center gap-2">
                 <span
                     className={`inline-flex min-w-0 items-center gap-1.5 text-xs ${
-                        missing ? "text-warning" : tone === "danger" ? "text-danger" : "text-foreground"
+                        missing
+                            ? "text-warning"
+                            : tone === "danger"
+                              ? "text-danger"
+                              : "text-foreground"
                     }`}
                     title={option?.sublabel ?? grant.ref}
                 >
@@ -298,12 +413,14 @@ function GrantRow({
                 </span>
 
                 {window ? (
-                    <span className={`truncate text-xs ${window.spent ? "text-muted-foreground" : "text-foreground"}`}>
+                    <span
+                        className={`truncate text-xs ${window.spent ? "text-muted-foreground" : "text-foreground"}`}
+                    >
                         {window.text}
                     </span>
                 ) : null}
 
-                <span className="ml-auto flex shrink-0 items-center gap-1">
+                <span className="ms-auto flex shrink-0 items-center gap-1">
                     <button
                         type="button"
                         disabled={disabled}
@@ -355,7 +472,11 @@ function GrantWindow({
     const [from, setFrom] = useState(toInputValue(grant.from));
     const [until, setUntil] = useState(toInputValue(grant.until));
 
-    const draft: WafPrincipalGrant = { ref: grant.ref, from: toSeconds(from), until: toSeconds(until) };
+    const draft: WafPrincipalGrant = {
+        ref: grant.ref,
+        from: toSeconds(from),
+        until: toSeconds(until)
+    };
     // The same schema the server validates against, so the message an operator reads
     // here is the one that would have come back.
     const parsed = wafPrincipalGrantSchema.safeParse(draft);
@@ -373,12 +494,12 @@ function GrantWindow({
     };
 
     return (
-        <div className="flex flex-wrap items-end gap-2 pl-5">
+        <div className="flex flex-wrap items-end gap-2 ps-5">
             <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                 {t("principals.starts")}
-                <Input
-                    type="datetime-local"
-                    className="h-8 w-auto text-xs"
+                <DateInput
+                    mode="datetime"
+                    className="w-auto"
                     value={from}
                     disabled={disabled}
                     onChange={(event) => setFrom(event.target.value)}
@@ -387,9 +508,9 @@ function GrantWindow({
             </label>
             <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                 {t("principals.expires")}
-                <Input
-                    type="datetime-local"
-                    className="h-8 w-auto text-xs"
+                <DateInput
+                    mode="datetime"
+                    className="w-auto"
                     value={until}
                     disabled={disabled}
                     onChange={(event) => setUntil(event.target.value)}
@@ -424,13 +545,22 @@ function describeWindow(
 ): { text: string; spent: boolean } | null {
     const now = Date.now() / 1000;
     if (grant.until !== undefined && now >= grant.until) {
-        return { text: t("principals.expired", { when: dateTime(new Date(grant.until * 1000)) }), spent: true };
+        return {
+            text: t("principals.expired", { when: dateTime(new Date(grant.until * 1000)) }),
+            spent: true
+        };
     }
     if (grant.from !== undefined && now < grant.from) {
-        return { text: t("principals.from", { when: dateTime(new Date(grant.from * 1000)) }), spent: true };
+        return {
+            text: t("principals.from", { when: dateTime(new Date(grant.from * 1000)) }),
+            spent: true
+        };
     }
     if (grant.until !== undefined) {
-        return { text: t("principals.until", { when: dateTime(new Date(grant.until * 1000)) }), spent: false };
+        return {
+            text: t("principals.until", { when: dateTime(new Date(grant.until * 1000)) }),
+            spent: false
+        };
     }
     return null;
 }

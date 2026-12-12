@@ -16,6 +16,7 @@
 import { z } from "zod";
 import { getTranslations } from "@/lib/i18n/request";
 import { requireUser } from "@/lib/session";
+import { stepUpRefusal } from "@/lib/step-up-gate";
 import { revalidatePath } from "next/cache";
 import { findPeople } from "@/lib/people-search";
 import { normalizeRelPath } from "@polaris/core";
@@ -92,10 +93,15 @@ export async function transferOrgsAction(): Promise<{ id: string; name: string }
 
 export async function sendTransferAction(
     input: z.input<typeof sendSchema>
-): Promise<{ sent?: number; error?: string }> {
+): Promise<{ sent?: number; error?: string; stepUp?: true }> {
     const user = await requireUser();
     const parsed = sendSchema.safeParse(input);
     if (!parsed.success) return { error: (await getTranslations("drive"))("errors.notSendable") };
+    // A move leaves the sender without it once it is taken: it needs a fresh proof, a copy does not.
+    if (parsed.data.mode === "move") {
+        const unproved = await stepUpRefusal(user, "ownership-transfer");
+        if (unproved) return unproved;
+    }
     try {
         const made = await transfers.sendTransfer({
             senderId: user.id,
@@ -160,7 +166,8 @@ export async function acceptTransferAction(
 
 export async function declineTransferAction(transferId: string): Promise<{ error?: string }> {
     const user = await requireUser();
-    if (!z.string().uuid().safeParse(transferId).success) return { error: (await getTranslations("drive"))("errors.notAnOffer") };
+    if (!z.string().uuid().safeParse(transferId).success)
+        return { error: (await getTranslations("drive"))("errors.notAnOffer") };
     try {
         await transfers.declineTransfer(transferId, user.id);
         revalidatePath("/drive");
@@ -172,7 +179,8 @@ export async function declineTransferAction(transferId: string): Promise<{ error
 
 export async function cancelTransferAction(transferId: string): Promise<{ error?: string }> {
     const user = await requireUser();
-    if (!z.string().uuid().safeParse(transferId).success) return { error: (await getTranslations("drive"))("errors.notAnOffer") };
+    if (!z.string().uuid().safeParse(transferId).success)
+        return { error: (await getTranslations("drive"))("errors.notAnOffer") };
     try {
         await transfers.cancelTransfer(transferId, user.id);
         revalidatePath("/drive");
@@ -186,7 +194,8 @@ export async function cancelTransferAction(transferId: string): Promise<{ error?
  *  it. Only the notice goes; what happened already happened. */
 export async function dismissTransferNoticeAction(transferId: string): Promise<{ error?: string }> {
     const user = await requireUser();
-    if (!z.string().uuid().safeParse(transferId).success) return { error: (await getTranslations("drive"))("errors.notAnOffer") };
+    if (!z.string().uuid().safeParse(transferId).success)
+        return { error: (await getTranslations("drive"))("errors.notAnOffer") };
     try {
         await transfers.dismissTransferNotice(transferId, user.id);
         revalidatePath("/drive");

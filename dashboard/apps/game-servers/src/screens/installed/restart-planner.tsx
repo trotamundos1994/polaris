@@ -23,9 +23,10 @@
  */
 
 import * as actions from "./restart-actions";
+import { requestPower } from "../../components/power-request";
 import { useGameText } from "../game-text";
 import { hostUi } from "@polaris/app-host/client";
-import { Button, Card, CardBody, Input } from "@polaris/ui";
+import { Button, Card, CardBody, DateInput, pollWhileVisible } from "@polaris/ui";
 import type { PendingRestart } from "../../lib/games-restart";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { CalendarClock, Loader2, RotateCcw, Users, X } from "lucide-react";
@@ -38,6 +39,7 @@ const RESTARTING_FOR_MS = 10 * 60_000;
 const WATCH_BOOKED_MS = 15_000;
 
 const { RelativeTime } = hostUi.relativeTime;
+const { useConfirm } = hostUi.confirmDialog;
 
 export function RestartPlanner({
     installedAppId,
@@ -46,6 +48,7 @@ export function RestartPlanner({
     reason,
     title,
     detail,
+    playersOnline = 0,
     onRestarted
 }: {
     installedAppId: string;
@@ -61,6 +64,9 @@ export function RestartPlanner({
     /** What is waiting, for a change that is not a saved setting. */
     title?: string;
     detail?: string;
+    /** Who would be disconnected. Restarting now with anybody on is asked about
+     *  first; with nobody on there is nobody to ask for. */
+    playersOnline?: number;
     onRestarted?: () => void;
 }) {
     const t = useGameText("games");
@@ -78,6 +84,7 @@ export function RestartPlanner({
     const [error, setError] = useState<string | null>(null);
     /** The time somebody is typing, while they are typing it. */
     const [at, setAt] = useState<string | null>(null);
+    const [confirm, confirmElement] = useConfirm();
 
     const load = useCallback(async () => {
         const answer = await actions.readGameRestartAction(installedAppId);
@@ -98,8 +105,7 @@ export function RestartPlanner({
     // own, when the server empties or the time comes.
     useEffect(() => {
         if (!pending) return;
-        const timer = setInterval(() => void load(), WATCH_BOOKED_MS);
-        return () => clearInterval(timer);
+        return pollWhileVisible(() => void load(), WATCH_BOOKED_MS);
     }, [pending, load]);
 
     useEffect(() => {
@@ -144,17 +150,35 @@ export function RestartPlanner({
     }
 
     async function now(): Promise<void> {
+        if (
+            playersOnline > 0 &&
+            !(await confirm({
+                title: t("restartPlanner.confirmTitle"),
+                description: t("restartPlanner.confirmBody", { count: playersOnline }),
+                confirmLabel: t("restartPlanner.restartNow")
+            }))
+        ) {
+            return;
+        }
         setBusy("now");
         setError(null);
-        const answer = await actions.restartGameNowAction(installedAppId);
+        // Restarting from the moment it is pressed, not from when the world has
+        // been written and the container has gone down - seconds in which the
+        // button looked untouched. A refusal takes it back and says why.
+        setRestartingSince(Date.now());
+        const answer = await requestPower(
+            installedAppId,
+            "restart",
+            t("errors.theServerCouldNotBe")
+        );
         setBusy(null);
         if (answer.error) {
+            setRestartingSince(null);
             setError(answer.error);
             return;
         }
         booked.current = false;
         setPending(null);
-        setRestartingSince(Date.now());
         onRestarted?.();
     }
 
@@ -278,8 +302,8 @@ export function RestartPlanner({
 
                 {at !== null && !pending && (
                     <div className="flex flex-wrap items-center gap-2">
-                        <Input
-                            type="datetime-local"
+                        <DateInput
+                            mode="datetime"
                             className="w-56"
                             aria-label={t("restartPlanner.whenToRestart")}
                             value={at}
@@ -305,6 +329,7 @@ export function RestartPlanner({
                     </p>
                 )}
             </CardBody>
+            {confirmElement}
         </Card>
     );
 }

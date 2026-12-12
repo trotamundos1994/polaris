@@ -26,8 +26,10 @@
  */
 
 import { micGain } from "./mic-gain";
+import { canShareScreen } from "./call-media";
 import { filterMic, type FilteredMic } from "./mic-filter";
 import { micCleanup, micConstraints } from "./mic-cleanup";
+import { holdReload } from "@/lib/reload-safety";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { recordingExtension, recordingType } from "./recording-format";
 
@@ -66,10 +68,7 @@ export function clipRecordingType(): string | null {
  * not offering one.
  */
 export function canRecordClip(): boolean {
-    return (
-        clipRecordingType() !== null &&
-        typeof navigator?.mediaDevices?.getDisplayMedia === "function"
-    );
+    return clipRecordingType() !== null && canShareScreen();
 }
 
 /** The name a clip is sent under. Plain, like a voice message: the message says
@@ -94,6 +93,17 @@ export interface ClipSources {
 
 export type ClipStage = "idle" | "starting" | "recording" | "paused" | "ready";
 
+/** Why a clip could not be made as asked, as a key of `chat.clip.errors`. */
+export type ClipError =
+    | ""
+    | "unsupported"
+    | "withoutCamera"
+    | "withoutMicrophone"
+    | "noPicture"
+    | "notStarted"
+    | "notEncoded"
+    | "tooLarge";
+
 export interface ClipRecording {
     readonly stage: ClipStage;
     /** How long it has run for, in seconds, not counting time paused. */
@@ -102,7 +112,7 @@ export interface ClipRecording {
     readonly file: File | null;
     /** A URL for playing it back, revoked when it is thrown away. */
     readonly preview: string | null;
-    readonly error: string;
+    readonly error: ClipError;
     /** The composed picture, for the preview shown while it records. Null until
      *  a recording is running. */
     readonly canvas: HTMLCanvasElement | null;
@@ -144,10 +154,12 @@ interface Machinery {
 
 export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
     const [stage, setStage] = useState<ClipStage>("idle");
+    // Anything but idle is a clip somebody is making or has not sent yet.
+    useEffect(() => (stage === "idle" ? undefined : holdReload()), [stage]);
     const [seconds, setSeconds] = useState(0);
     const [file, setFile] = useState<File | null>(null);
     const [preview, setPreview] = useState<string | null>(null);
-    const [error, setError] = useState("");
+    const [error, setError] = useState<ClipError>("");
     const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
 
     const kit = useRef<Machinery>({
@@ -216,7 +228,7 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
         async (sources: ClipSources) => {
             const type = clipRecordingType();
             if (!type) {
-                setError("This browser cannot record video");
+                setError("unsupported");
                 return;
             }
             setError("");
@@ -270,11 +282,7 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
                     // The screen is already being shared and is the point of the
                     // recording; losing the face is worth saying and not worth
                     // abandoning it for.
-                    setError(
-                        sources.camera
-                            ? "Recording without the camera - it could not be opened"
-                            : "Recording without the microphone - it could not be opened"
-                    );
+                    setError(sources.camera ? "withoutCamera" : "withoutMicrophone");
                 }
             }
 
@@ -300,7 +308,7 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
                 if (!composed) {
                     teardown();
                     setStage("idle");
-                    setError("This browser cannot compose the picture");
+                    setError("noPicture");
                     return;
                 }
                 parts.canvas = composed.canvas;
@@ -313,8 +321,24 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
             for (const track of audio.tracks) recorded.addTrack(track);
             parts.recorded = recorded;
 
-            const recorder = new MediaRecorder(recorded, { mimeType: type });
+            // A slice per second, so the size is known as it grows rather than
+            // only at the end.
+            let recorder: MediaRecorder;
+            try {
+                recorder = new MediaRecorder(recorded, { mimeType: type });
+                recorder.start(1000);
+            } catch {
+                teardown();
+                setStage("idle");
+                setError("notStarted");
+                return;
+            }
             parts.recorder = recorder;
+            // An encoder the browser said it had and then did not. The recorder
+            // stops itself after this, and `onstop` below lets go of everything.
+            recorder.onerror = () => {
+                setError("notEncoded");
+            };
             recorder.ondataavailable = (event) => {
                 if (event.data.size === 0) return;
                 parts.chunks.push(event.data);
@@ -323,7 +347,7 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
                 // full of movement makes bytes far faster than a still one.
                 if (parts.bytes > ceiling.current && recorder.state !== "inactive") {
                     parts.stopping = true;
-                    setError("Stopped: the recording reached the size a message can carry");
+                    setError("tooLarge");
                     recorder.stop();
                 }
             };
@@ -350,9 +374,6 @@ export function useClipRecorder(options: { maxBytes: number }): ClipRecording {
                 }
             });
 
-            // A slice per second, so the size is known as it grows rather than
-            // only at the end.
-            recorder.start(1000);
             setSeconds(0);
             setStage("recording");
         },
@@ -429,7 +450,7 @@ function compose(
     const face = videoOf(camera);
 
     /** How big the face is, as a share of the picture's width. A fifth is what
-     *  every client that does this settled on: recognisable, and not in the way
+     *  every client that does this settled on: recognizable, and not in the way
      *  of what is being shown. */
     const faceSize = Math.round(width * 0.2);
     const margin = Math.round(width * 0.02);

@@ -25,8 +25,10 @@ const SEEDS = 500;
  * sprinting: heading for the point the plan passes the hole at (`through`),
  * pushing toward it until they would only just stop in time, then pushing back
  * to a standstill. They steer for a hole only once their head is under the
- * floor above it, and until then slow down. Their 0.6 by 1.8 box is checked against every floor block it meets.
- * Answers the floor they landed on, or null when they reached the water.
+ * floor above it, and until then slow down. Their 0.6 by 1.8 box is checked against every floor block it meets,
+ * and every block hung between the floors.
+ * Answers the floor they landed on (or under whose obstacle they were caught),
+ * or null when they reached the water.
  */
 function fall(shaft: dropper.Shaft): number | null {
     const {
@@ -91,6 +93,17 @@ function fall(shaft: dropper.Shaft): number | null {
         vy = (vy - gravity) * verticalDrag;
         vx *= drag;
         vz *= drag;
+        // In a block hung in the air: caught by it.
+        for (const one of shaft.obstacles)
+            if (
+                x + half > one.x &&
+                x - half < one.x + 1 &&
+                z + half > one.z &&
+                z - half < one.z + 1 &&
+                y < one.y + 1 &&
+                y + height > one.y
+            )
+                return level + 1;
         // In a floor's block: inside its hole, or landed on it.
         const floor = shaft.floors[level]!;
         const hole = shaft.holes[level]!;
@@ -110,45 +123,61 @@ const shaftOf = (difficulty: (typeof DIFFICULTIES)[number], levels: number, seed
     dropper.shaft({ levels, difficulty }, seed, { x: 40, z: -12 }, 90);
 
 describe("a dropper's shaft", () => {
-    it("keeps every rule, and a careful player makes every hole, over thousands of runs", () => {
-        const report: string[] = [];
-        let plans = 0;
-        for (const difficulty of DIFFICULTIES)
-            for (const levels of LEVELS) {
-                let broke = 0;
-                let missed = 0;
-                let tallest = 0;
-                let needs = 0;
-                let drops = 0;
-                for (let seed = 0; seed < SEEDS; seed += 1) {
-                    const shaft = shaftOf(difficulty, levels, `run-${seed}`);
-                    const problems = dropper.planProblems(shaft.plan);
-                    if (problems.length > 0) {
-                        broke += 1;
-                        if (broke === 1) report.push(`${difficulty} ${levels}: ${problems[0]}`);
+    // Thousands of simulated falls: deterministic, but past the default
+    // timeout on a busy CI runner.
+    it(
+        "keeps every rule, and a careful player makes every hole, over thousands of runs",
+        {
+            timeout: 180_000
+        },
+        () => {
+            const report: string[] = [];
+            let plans = 0;
+            for (const difficulty of DIFFICULTIES)
+                for (const levels of LEVELS) {
+                    let broke = 0;
+                    let missed = 0;
+                    let tallest = 0;
+                    let needs = 0;
+                    let drops = 0;
+                    for (let seed = 0; seed < SEEDS; seed += 1) {
+                        const shaft = shaftOf(difficulty, levels, `run-${seed}`);
+                        const problems = [
+                            ...dropper.planProblems(shaft.plan),
+                            ...dropper.obstacleProblems(
+                                shaft.plan,
+                                dropper.obstaclesFor(shaft.plan, `run-${seed}`)
+                            )
+                        ];
+                        if (problems.length > 0) {
+                            broke += 1;
+                            if (broke === 1) report.push(`${difficulty} ${levels}: ${problems[0]}`);
+                        }
+                        const landed = fall(shaft);
+                        if (landed !== null) {
+                            missed += 1;
+                            if (missed === 1)
+                                report.push(
+                                    `${difficulty} ${levels} run-${seed}: landed on ${landed}`
+                                );
+                        }
+                        tallest = Math.max(tallest, shaft.volume.y2 - shaft.volume.y1 + 1);
+                        needs += shaft.plan.levels.reduce((sum, one) => sum + one.need, 0) / levels;
+                        drops += shaft.plan.levels.reduce((sum, one) => sum + one.drop, 0) / levels;
+                        plans += 1;
                     }
-                    const landed = fall(shaft);
-                    if (landed !== null) {
-                        missed += 1;
-                        if (missed === 1)
-                            report.push(`${difficulty} ${levels} run-${seed}: landed on ${landed}`);
-                    }
-                    tallest = Math.max(tallest, shaft.volume.y2 - shaft.volume.y1 + 1);
-                    needs += shaft.plan.levels.reduce((sum, one) => sum + one.need, 0) / levels;
-                    drops += shaft.plan.levels.reduce((sum, one) => sum + one.drop, 0) / levels;
-                    plans += 1;
+                    report.push(
+                        `${difficulty} ${levels}: ${broke} broke a rule, ${missed} missed, tallest ${tallest}, mean move ${(needs / SEEDS).toFixed(2)}, mean drop ${(drops / SEEDS).toFixed(1)}`
+                    );
+                    expect(broke, report.join("\n")).toBe(0);
+                    expect(missed, report.join("\n")).toBe(0);
+                    // Fits over the sea and under a 1.18 world's build limit (319),
+                    // with its lift: twenty hard floors included.
+                    expect(tallest + dropper.LIFT + 63, report.join("\n")).toBeLessThanOrEqual(319);
                 }
-                report.push(
-                    `${difficulty} ${levels}: ${broke} broke a rule, ${missed} missed, tallest ${tallest}, mean move ${(needs / SEEDS).toFixed(2)}, mean drop ${(drops / SEEDS).toFixed(1)}`
-                );
-                expect(broke, report.join("\n")).toBe(0);
-                expect(missed, report.join("\n")).toBe(0);
-                // Fits over the sea and under a 1.18 world's build limit (319),
-                // with its lift: twenty hard floors included.
-                expect(tallest + dropper.LIFT + 63, report.join("\n")).toBeLessThanOrEqual(319);
-            }
-        expect(plans).toBe(DIFFICULTIES.length * LEVELS.length * SEEDS);
-    });
+            expect(plans).toBe(DIFFICULTIES.length * LEVELS.length * SEEDS);
+        }
+    );
 
     it("lays out the same shaft for the same run, and another for another", () => {
         const one = shaftOf("medium", 10, "same");
@@ -350,7 +379,10 @@ describe("a dropper's shaft", () => {
                             );
                             for (let y = next + 1; y < floor; y += 1)
                                 check(
-                                    !blocks.has(`${x} ${y} ${z}`),
+                                    !blocks.has(`${x} ${y} ${z}`) ||
+                                        shaft.obstacles.some(
+                                            (one) => one.x === x && one.y === y && one.z === z
+                                        ),
                                     `in the air at ${x} ${y} ${z}`
                                 );
                         }
@@ -389,6 +421,64 @@ describe("a dropper's shaft", () => {
             }
         expect(wrong).toEqual([]);
         expect(shafts).toBe(90);
+    });
+
+    it("hangs blocks between the floors from design 2, more the harder, and keeps design 1 as it was", () => {
+        for (const difficulty of DIFFICULTIES)
+            for (let seed = 0; seed < 40; seed += 1) {
+                const shaft = shaftOf(difficulty, 10, `hang-${seed}`);
+                // On the way to every floor but the first, as many as asked
+                // wherever there is room.
+                expect(shaft.obstacles.length).toBeGreaterThanOrEqual(9);
+                expect(shaft.obstacles.length).toBeLessThanOrEqual(
+                    9 * dropper.OBSTACLES[difficulty]
+                );
+                for (const one of shaft.obstacles) {
+                    expect(one.y).toBeLessThan(shaft.top);
+                    expect(shaft.floors).not.toContain(one.y);
+                }
+                const old = dropper.shaft(
+                    { levels: 10, difficulty },
+                    `hang-${seed}`,
+                    { x: 40, z: -12 },
+                    90,
+                    1
+                );
+                expect(old.obstacles).toEqual([]);
+                expect(old.boxes.some((box) => box.block === "minecraft:white_concrete")).toBe(
+                    true
+                );
+                // Design 1's floors in their old order, the plan the same.
+                expect(old.plan).toEqual(shaft.plan);
+                expect(
+                    old.boxes.find(
+                        (box) => box.y1 === old.floors[0] && box.block.endsWith("_concrete")
+                    )?.block
+                ).toBe("minecraft:red_concrete");
+            }
+        const looks = new Set(
+            Array.from({ length: 60 }, (_, seed) => {
+                const shaft = shaftOf("easy", 5, `look-${seed}`);
+                const outer = dropper.HALF + 1;
+                return `${shaft.boxes.find((box) => box.x1 === shaft.center.x - outer && box.y1 === shaft.bottom + 1)?.block}`;
+            })
+        );
+        expect(looks.size).toBeGreaterThan(2);
+    });
+
+    it("never hangs a block in the way from one hole to the next", () => {
+        const laid = dropper.plan({ levels: 2, difficulty: "hard" }, "in-the-way");
+        const above = laid.levels[0]!.hole;
+        const below = laid.levels[1]!.hole;
+        expect(
+            dropper.obstacleProblems(laid, [
+                { level: 1, x: below.x, z: below.z, under: Math.floor(laid.levels[1]!.drop / 2) }
+            ])
+        ).toEqual(["an obstacle over floor 2: in the way down"]);
+        expect(dropper.clearance({ x: above.x, z: above.z }, above, below)).toBe(0);
+        expect(dropper.obstacleProblems(laid, [{ level: 0, x: 0, z: 0, under: 2 }])).toEqual([
+            "an obstacle over floor 1: no floor above it"
+        ]);
     });
 
     it("counts the floors a player fell through", () => {
@@ -503,8 +593,17 @@ describe("the dropper's data pack", () => {
             "scoreboard players set Ana pe_drop 0",
             `scoreboard players set Ana pe_low ${(shaft.top + 1) * 64}`,
             "scoreboard players set Ana pe_back 0",
-            "tag Ana remove polaris_drop_sent"
+            "tag Ana remove polaris_drop_sent",
+            "execute if entity @a[name=Ana,team=] run team join pe_dropper Ana"
         ]);
+        // Nobody pushes or punches anybody on the way down, and the team goes
+        // with the scores.
+        expect(dropper.SCORES_ADDED).toContain("team modify pe_dropper collisionRule never");
+        expect(dropper.SCORES_ADDED).toContain("team modify pe_dropper friendlyFire false");
+        expect(dropper.SCORES_REMOVED).toContain("team remove pe_dropper");
+        expect(dropper.leaveTeam("Ana")).toBe(
+            "execute if entity @a[name=Ana,team=pe_dropper] run team leave Ana"
+        );
         expect(dropper.backLines('"x"')).toEqual([
             'execute as @a[tag=pe_in,scores={pe_back=1..}] run tellraw @s "x"',
             "scoreboard players set @a[tag=pe_in,scores={pe_back=1..}] pe_back 0"

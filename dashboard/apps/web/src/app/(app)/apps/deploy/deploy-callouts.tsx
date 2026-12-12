@@ -9,23 +9,21 @@
 
 import { Button, cn } from "@polaris/ui";
 import { LikelyCause } from "./likely-cause";
+import { DeployFailureLine } from "./deploy-failure";
 import { useTranslations } from "@/components/i18n/i18n-provider";
 import { isInFlightStatus } from "@/lib/deploy/status";
-import { deployFreshnessAction, imageUpdateAction } from "./glance-actions";
+import * as polls from "./deploy-polls";
 import { useEffect, useState, type ReactNode } from "react";
 import type { DeployFreshness } from "@/lib/deploy/freshness";
 import type { DeploymentSummary } from "@/lib/deploy-service";
 import { FAILED_DEPLOY_STATUSES } from "@/lib/deploy/attention";
-import { ArrowUpRight, CircleAlert, GitCommitHorizontal, Loader2, PackageCheck } from "lucide-react";
-
-/** The first line of an error that says something, for a callout that has one line. */
-function firstErrorLine(error: string | null): string | null {
-    const line = error
-        ?.split(/\r?\n/)
-        .map((part) => part.trim())
-        .find((part) => part.length > 0);
-    return line ?? null;
-}
+import {
+    ArrowUpRight,
+    CircleAlert,
+    GitCommitHorizontal,
+    Loader2,
+    PackageCheck
+} from "lucide-react";
 
 // A minute, like the server's own cache: reopening the panel does not ask again.
 const FRESHNESS_TTL_MS = 60_000;
@@ -48,7 +46,8 @@ function useFreshness(applicationId: string, sha: string | null): DeployFreshnes
             return;
         }
         let active = true;
-        void deployFreshnessAction(applicationId)
+        void polls
+            .deployFreshness(applicationId)
             .catch(() => null)
             .then((result) => {
                 freshnessCache.set(key, { at: Date.now(), value: result });
@@ -63,7 +62,10 @@ function useFreshness(applicationId: string, sha: string | null): DeployFreshnes
 
 /** Whether the updates scan found a newer image for this release. Read once per
  *  release shown, since the scan only runs every half hour. */
-function useImageUpdate(applicationId: string, deploymentId: string | null): { image: string } | null {
+function useImageUpdate(
+    applicationId: string,
+    deploymentId: string | null
+): { image: string } | null {
     const [value, setValue] = useState<{ image: string } | null>(null);
     useEffect(() => {
         if (!deploymentId) {
@@ -71,7 +73,8 @@ function useImageUpdate(applicationId: string, deploymentId: string | null): { i
             return;
         }
         let active = true;
-        void imageUpdateAction(applicationId)
+        void polls
+            .imageUpdate(applicationId)
             .catch(() => null)
             .then((result) => {
                 if (active) setValue(result);
@@ -104,14 +107,19 @@ function Callout({
                 tone === "danger" ? "border-danger-edge bg-danger-soft" : "border-border bg-card"
             )}
         >
-            <span className={cn("flex size-4 self-start pt-0.5", tone === "danger" ? "text-danger-ink" : "text-primary")}>
+            <span
+                className={cn(
+                    "flex size-4 self-start pt-0.5",
+                    tone === "danger" ? "text-danger-ink" : "text-primary"
+                )}
+            >
                 {icon}
             </span>
             <div className="min-w-0 flex-1 basis-48">
                 <p className="text-sm font-medium text-foreground">{title}</p>
                 {detail && <div className="mt-0.5 text-xs text-muted-foreground">{detail}</div>}
             </div>
-            {children && <div className="ml-auto flex shrink-0 items-center gap-2">{children}</div>}
+            {children && <div className="ms-auto flex shrink-0 items-center gap-2">{children}</div>}
         </div>
     );
 }
@@ -149,7 +157,6 @@ export function DeployCallouts({
     const imageUpdate = useImageUpdate(applicationId, active?.id ?? null);
 
     const failed = latest && FAILED_DEPLOY_STATUSES.includes(latest.status) ? latest : null;
-    const errorLine = failed ? firstErrorLine(failed.error) : null;
     // A build already on its way brings the branch head with it.
     const behind = !moving && freshness && freshness.behindBy > 0 ? freshness : null;
 
@@ -173,12 +180,10 @@ export function DeployCallouts({
                     title={t("callouts.failed")}
                     detail={
                         <>
-                            {errorLine && (
-                                <span className="line-clamp-2 break-words font-mono text-danger-ink" title={errorLine}>
-                                    {errorLine}
-                                </span>
+                            <DeployFailureLine status={failed.status} error={failed.error} />
+                            {active && active.id !== failed.id && (
+                                <span>{t("callouts.previousLive")}</span>
                             )}
-                            {active && active.id !== failed.id && <span>{t("callouts.previousLive")}</span>}
                         </>
                     }
                 >

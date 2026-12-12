@@ -13,6 +13,7 @@
  */
 
 import { z } from "zod";
+import { versionAtLeast } from "../version-compare";
 import { gameMessage } from "../../game-message";
 import type { GameKey } from "../../../../messages";
 
@@ -57,10 +58,38 @@ export const EVENT_KINDS = [
     "sky-wars",
     "village-defense",
     "bingo",
-    "boss-fishing"
+    "boss-fishing",
+    "nether-maze",
+    "acid-rain",
+    "elytra-race",
+    "downhill-race",
+    "impostor",
+    "glass-bridge",
+    "tug-of-war",
+    "pillars",
+    "knockback-brawl"
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];
+
+/**
+ * Kinds no new event can be: the ice boat race, replaced by the downhill one
+ * (which still builds its track with the same code). Still read, so a run of
+ * one that is under way finishes; left out of the screen and of a server's
+ * defaults, and a saved one is read as the kind that replaced it
+ * (`replaceRetired`).
+ */
+export const RETIRED_KINDS: readonly EventKind[] = ["boat-race"];
+
+/** The kind each retired one is read as. */
+const REPLACED_BY = { "boat-race": "downhill-race" } as const satisfies Partial<
+    Record<EventKind, EventKind>
+>;
+
+/** The kinds a new event can be. */
+export const OFFERED_KINDS: readonly EventKind[] = EVENT_KINDS.filter(
+    (kind) => !RETIRED_KINDS.includes(kind)
+);
 
 /** Where the settings live in the install's config. Edited by the screen. */
 export const EVENTS_KEY = "events";
@@ -212,8 +241,16 @@ export const METEOR_ORES = ["common", "precious", "diamond", "debris"] as const;
 export const PARKOUR_DIFFICULTIES = ["easy", "medium", "hard"] as const;
 /** How a parkour course looks: its blocks, and whether it is climbed by ladder or vine. */
 export const PARKOUR_THEMES = ["classic", "frost", "jungle", "nether"] as const;
-/** The shapes a parkour course takes: rows snaking up, or a tower climbed round. */
-export const PARKOUR_SHAPES = ["rows", "tower"] as const;
+/** The shapes a parkour course takes: rows snaking up, a tower climbed round,
+ *  one long line, a snake winding on, or a spiral winding outward. */
+export const PARKOUR_SHAPES = ["rows", "tower", "line", "snake", "spiral"] as const;
+/** The shapes there were before a line, a snake and a spiral: what a parkour
+ *  saved without any reads as, so a race already running keeps its course. A
+ *  new event has every shape on (`newPreset`). */
+export const PARKOUR_SHAPES_BEFORE = ["rows", "tower"] as const;
+/** Carried by every parkour saved since a new event's shapes became all of
+ *  them: one without it that still has only the old two never chose them. */
+export const PARKOUR_SHAPES_REVISION = 2;
 /** The sword a team duel hands everybody, alike for all. */
 export const DUEL_KITS = ["wood", "stone", "iron"] as const;
 /** Where a build battle's theme comes from: the built-in list or the operator's. */
@@ -222,6 +259,35 @@ export const THEME_MODES = ["random", "mine"] as const;
 export const BINGO_GOALS = ["line", "card"] as const;
 /** What a SkyWars island's chests hold: plain survival gear, or rich. */
 export const SKY_WARS_LOOT = ["normal", "rich"] as const;
+/** A pillars game's pace: an item every few seconds and the void rising after
+ *  two minutes, so a round is over in about the time the other last-standing
+ *  games take. Before `PILLARS_PACE_SINCE` it was 7 seconds and 4 minutes. */
+const PILLARS_INTERVAL = 4;
+const PILLARS_VOID_AFTER = 2;
+const OLD_PILLARS_INTERVAL = 7;
+const OLD_PILLARS_VOID_AFTER = 4;
+const OLD_PILLARS_MINUTES = 10;
+
+/** What a pillars game hands out: a mix, blocks only, or the wild stuff too. */
+export const PILLAR_POOLS = ["balanced", "blocks", "chaos"] as const;
+
+/** How a glass bridge is crossed: everybody at once, or one at a time. */
+export const GLASS_BRIDGE_MODES = ["free", "turns"] as const;
+/** A nether maze's rooms a side, and how many of them are deadly. */
+export const MAZE_SIZES = ["small", "medium", "large"] as const;
+export const MAZE_HAZARDS = ["few", "some", "many"] as const;
+/** How big an acid rain's arena is, and how fast its rain fills a player's
+ *  bar and eats their shelter. */
+export const ACID_SIZES = ["small", "medium", "large"] as const;
+export const ACIDITIES = ["mild", "harsh"] as const;
+/** How many pillars stand beside the line between each two rings of an elytra race. */
+export const ELYTRA_OBSTACLES = ["none", "few", "many"] as const;
+/** How often a downhill boat race's ice drops a block: every 14 blocks, or every 9. */
+export const DOWNHILL_STEEPNESS = ["gentle", "steep"] as const;
+
+/** How big hide and seek's house is: by how many play, or three, four or five
+ *  rooms along a side. */
+export const HOUSE_SIZES = ["auto", "small", "medium", "large"] as const;
 
 export type Language = (typeof LANGUAGES)[number];
 
@@ -264,6 +330,46 @@ function legacySpleef(value: unknown): unknown {
     const one = SPLEEF_VARIANTS.find((way) => way === variant);
     return { ...rest, variants: one ? [one] : [...SPLEEF_VARIANTS] };
 }
+
+/** The king of the hill's circle, and what every one was given before it. */
+export const RING_RADIUS = 10;
+const OLD_RING_RADIUS = 6;
+
+/** The fewest an impostor game is played by: one impostor among three crew. */
+export const IMPOSTOR_FLOOR = 4;
+
+/** Hide and seek's time to hide, and the most it may be. */
+export const HIDE_SECONDS = 90;
+export const MOST_HIDE_SECONDS = 180;
+/** What every hide and seek was given before `HIDE_SECONDS`: nobody's choice.
+ *  45 first, then 75 - still too short to cross the house and settle. */
+const OLD_HIDE_SECONDS = 45;
+const LATER_HIDE_SECONDS = 75;
+
+/** Rooms along a side of the hide and seek house: by the size asked for, or by
+ *  how many play. */
+export function houseRooms(players: number, size: (typeof HOUSE_SIZES)[number] = "auto"): number {
+    if (size === "small") return 3;
+    if (size === "medium") return 4;
+    if (size === "large") return 5;
+    return players <= 8 ? 3 : players <= 16 ? 4 : 5;
+}
+
+/** Hide and seek's seeking time, once the hiding is over, when it follows the
+ *  arena's size: minutes by rooms along a side. */
+export const SEEK_MINUTES_BY_ROOMS: Readonly<Record<number, number>> = { 3: 5, 4: 7, 5: 9 };
+/** The seeking time an operator may set by hand. */
+export const SEEK_MINUTES = { min: 1, max: 60 } as const;
+/** Hide and seek's time between two of the hiders' calls, and the most it may
+ *  be set to. */
+export const REVEAL_SECONDS = 60;
+export const MOST_REVEAL_SECONDS = 600;
+/** Hide and seek's freeze potions: how many hiders get one, and how long a
+ *  seeker it reaches stands still, by default and at the most. */
+export const FREEZE_POTIONS = 1;
+export const MOST_FREEZE_POTIONS = 3;
+export const FREEZE_SECONDS = 5;
+export const FREEZE_SECONDS_RANGE = { min: 2, max: 15 } as const;
 
 /** What each kind can be set to. Every field has a default, so an event made on
  *  an older version of this screen reads as a whole one. */
@@ -342,7 +448,8 @@ export const optionsSchemas = {
         }),
     "king-of-the-hill": z.object({
         place: placeSchema.default({ mode: "players" }),
-        radius: z.number().int().min(3).max(20).default(6),
+        /** Ten since the ring was found too small to fight in (`OLD_RING_RADIUS`). */
+        radius: z.number().int().min(3).max(20).default(RING_RADIUS),
         /** Played by who joins, brought to it with nothing in their hands - their
          *  things kept and given back after - where nobody can die, and pushing
          *  is how the circle is won (`kinds/hill`). */
@@ -458,7 +565,9 @@ export const optionsSchemas = {
             .min(3, problem("atLeast", { count: 3 }))
             .max(12, problem("atMost", { count: 12 }))
             .default(4),
-        ores: z.enum(METEOR_ORES).default("precious")
+        ores: z.enum(METEOR_ORES).default("precious"),
+        /** Whether each crater's ground grows a creeping infection (1.19 on). */
+        infection: z.boolean().default(true)
     }),
     parkour: z.preprocess(
         legacyParkour,
@@ -477,6 +586,8 @@ export const optionsSchemas = {
                 .max(PARKOUR_SHAPES.length)
                 .transform((shapes) => PARKOUR_SHAPES.filter((shape) => shapes.includes(shape)))
                 .default([...PARKOUR_SHAPES]),
+            /** Marks shapes saved since every shape was the default (`migratePreset`). */
+            shapesRevision: z.literal(PARKOUR_SHAPES_REVISION).default(PARKOUR_SHAPES_REVISION),
             difficulty: z.enum(PARKOUR_DIFFICULTIES).default("medium"),
             /** Drawn for each run, or always one. */
             theme: z.enum(["random", ...PARKOUR_THEMES]).default("random"),
@@ -519,10 +630,10 @@ export const optionsSchemas = {
     "team-duel": z.object({
         /** The arena is built in the air above ground found here. */
         place: placeSchema.default({ mode: "players" }),
-        kit: z.enum(DUEL_KITS).default("stone"),
-        /** Hearts left at which a player is out of the fight and sent back to
-         *  their side, before the next blow can kill them. */
-        downHearts: z.number().int().min(1).max(6).default(3)
+        // A player is out by dying, kept whole by `keepInventory`: the hearts
+        // a player was once sent back at (`downHearts`) are no longer read,
+        // and an old save's are dropped as it is read.
+        kit: z.enum(DUEL_KITS).default("stone")
     }),
     "build-battle": z
         .object({
@@ -608,27 +719,72 @@ export const optionsSchemas = {
             .int()
             .min(1, problem("atLeast", { count: 1 }))
             .max(10, problem("atMost", { count: 10 }))
-            .default(3),
-        /** As in a duel: hearts left at which a player is sent back to their base. */
-        downHearts: z.number().int().min(1).max(6).default(3)
+            .default(3)
     }),
     "hide-and-seek": z.object({
         place: placeSchema.default({ mode: "players" }),
         /** How long the hiders have before the seekers can move: the house has
-         *  nine rooms to run through, so longer than a hall would need. */
+         *  nine rooms to run through, secret rooms to open and climbs to make,
+         *  so longer than a hall would need. Forty-five was too short to reach
+         *  the far rooms and settle (`OLD_HIDE_SECONDS`). */
         hideSeconds: z
             .number()
             .int()
             .min(15, problem("atLeast", { count: 15 }))
-            .max(90, problem("atMost", { count: 90 }))
-            .default(45),
+            .max(MOST_HIDE_SECONDS, problem("atMost", { count: MOST_HIDE_SECONDS }))
+            .default(HIDE_SECONDS),
         /** Seekers at the start; everybody found becomes one. */
         seekers: z
             .number()
             .int()
             .min(1, problem("atLeast", { count: 1 }))
             .max(3, problem("atMost", { count: 3 }))
-            .default(1)
+            .default(1),
+        house: z.enum(HOUSE_SIZES).default("auto"),
+        /** The time to seek once the hiding is over: "auto" follows the
+         *  arena's size (`SEEK_MINUTES_BY_ROOMS`), a number is minutes. The
+         *  preset's own `minutes` is not used: the run lasts the time to hide
+         *  and then this (`playSeconds`). */
+        seekMinutes: z
+            .union([
+                z.literal("auto"),
+                z
+                    .number()
+                    .int()
+                    .min(SEEK_MINUTES.min, problem("atLeast", { count: SEEK_MINUTES.min }))
+                    .max(SEEK_MINUTES.max, problem("atMost", { count: SEEK_MINUTES.max }))
+            ])
+            .default("auto"),
+        /** Seconds between the calls every hider still hidden gives, a few
+         *  blocks from where they are, once the seekers are out; 0 for none. */
+        revealSeconds: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(MOST_REVEAL_SECONDS, problem("atMost", { count: MOST_REVEAL_SECONDS }))
+            .default(REVEAL_SECONDS),
+        /** Hiders handed a freeze potion once, at a moment of the seeking
+         *  drawn from the run; 0 for none. */
+        freezePotions: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(MOST_FREEZE_POTIONS, problem("atMost", { count: MOST_FREEZE_POTIONS }))
+            .default(FREEZE_POTIONS),
+        /** Seconds a seeker the potion reaches cannot move or strike. */
+        freezeSeconds: z
+            .number()
+            .int()
+            .min(FREEZE_SECONDS_RANGE.min, problem("atLeast", { count: FREEZE_SECONDS_RANGE.min }))
+            .max(FREEZE_SECONDS_RANGE.max, problem("atMost", { count: FREEZE_SECONDS_RANGE.max }))
+            .default(FREEZE_SECONDS),
+        /** Minutes between the hiders' power-ups; 0 for none. */
+        powerUpMinutes: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(10, problem("atMost", { count: 10 }))
+            .default(2)
     }),
     "hot-potato": z.object({
         place: placeSchema.default({ mode: "players" }),
@@ -638,6 +794,25 @@ export const optionsSchemas = {
             .int()
             .min(10, problem("atLeast", { count: 10 }))
             .max(40, problem("atMost", { count: 40 }))
+            .default(20)
+    }),
+    "glass-bridge": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** Everybody on the bridge at once, or one at a time in a drawn order. */
+        mode: z.enum(GLASS_BRIDGE_MODES).default("free"),
+        /** Rows of panels to cross. */
+        steps: z
+            .number()
+            .int()
+            .min(6, problem("atLeast", { count: 6 }))
+            .max(20, problem("atMost", { count: 20 }))
+            .default(12),
+        /** In turns, the seconds a walker has to reach each next row. */
+        turnSeconds: z
+            .number()
+            .int()
+            .min(10, problem("atLeast", { count: 10 }))
+            .max(60, problem("atMost", { count: 60 }))
             .default(20)
     }),
     "sky-wars": z.object({
@@ -680,6 +855,156 @@ export const optionsSchemas = {
             .min(3, problem("atLeast", { count: 3 }))
             .max(30, problem("atMost", { count: 30 }))
             .default(10)
+    }),
+    "nether-maze": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** Rooms a side: 7, 11 or 15. */
+        size: z.enum(MAZE_SIZES).default("medium"),
+        /** How many rooms carry fire, magma or a lava pit. */
+        hazards: z.enum(MAZE_HAZARDS).default("some"),
+        height: z
+            .number()
+            .int()
+            .min(25, problem("atLeast", { count: 25 }))
+            .max(40, problem("atMost", { count: 40 }))
+            .default(30)
+    }),
+    "acid-rain": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** The arena's floor: 17, 23 or 29 blocks a side inside its walls. */
+        size: z.enum(ACID_SIZES).default("medium"),
+        /** How fast the rain fills a player's bar and eats a shelter. */
+        acidity: z.enum(ACIDITIES).default("mild"),
+        height: z
+            .number()
+            .int()
+            .min(25, problem("atLeast", { count: 25 }))
+            .max(40, problem("atMost", { count: 40 }))
+            .default(30)
+    }),
+    "elytra-race": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        laps: z
+            .number()
+            .int()
+            .min(1, problem("atLeast", { count: 1 }))
+            .max(3, problem("atMost", { count: 3 }))
+            .default(2),
+        obstacles: z.enum(ELYTRA_OBSTACLES).default("few"),
+        /** How high the start ring is over the ground. */
+        height: z
+            .number()
+            .int()
+            .min(40, problem("atLeast", { count: 40 }))
+            .max(80, problem("atMost", { count: 80 }))
+            .default(50)
+    }),
+    "downhill-race": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        steepness: z.enum(DOWNHILL_STEEPNESS).default("gentle"),
+        /** How high the finish, at the bottom, is over the ground. */
+        height: z
+            .number()
+            .int()
+            .min(25, problem("atLeast", { count: 25 }))
+            .max(40, problem("atMost", { count: 40 }))
+            .default(30)
+    }),
+    impostor: z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** Impostors asked for: never more than one for every three players
+         *  (`kinds/impostor` `impostorCount`). */
+        impostors: z
+            .number()
+            .int()
+            .min(1, problem("atLeast", { count: 1 }))
+            .max(3, problem("atMost", { count: 3 }))
+            .default(1),
+        /** Seconds an impostor waits between kills, and after "Go!" and a meeting. */
+        killCooldown: z
+            .number()
+            .int()
+            .min(10, problem("atLeast", { count: 10 }))
+            .max(60, problem("atMost", { count: 60 }))
+            .default(30),
+        /** Tasks each crew member is given. */
+        tasks: z
+            .number()
+            .int()
+            .min(1, problem("atLeast", { count: 1 }))
+            .max(8, problem("atMost", { count: 8 }))
+            .default(4),
+        /** Emergency meetings each player can call. */
+        emergencies: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(3, problem("atMost", { count: 3 }))
+            .default(1),
+        discussionSeconds: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(120, problem("atMost", { count: 120 }))
+            .default(30),
+        votingSeconds: z
+            .number()
+            .int()
+            .min(15, problem("atLeast", { count: 15 }))
+            .max(120, problem("atMost", { count: 120 }))
+            .default(30),
+        /** Whether everybody is told if whoever was voted out was an impostor. */
+        confirmEjects: z.boolean().default(true)
+    }),
+    "tug-of-war": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** Blocks from the center to each team's line: how far the marker has
+         *  to be pulled to win. */
+        ropeLength: z
+            .number()
+            .int()
+            .min(6, problem("atLeast", { count: 6 }))
+            .max(16, problem("atMost", { count: 16 }))
+            .default(10)
+    }),
+    pillars: z.object({
+        place: placeSchema.default({ mode: "players" }),
+        pool: z.enum(PILLAR_POOLS).default("balanced"),
+        /** Seconds between two items. */
+        interval: z
+            .number()
+            .int()
+            .min(3, problem("atLeast", { count: 3 }))
+            .max(20, problem("atMost", { count: 20 }))
+            .default(PILLARS_INTERVAL),
+        height: z
+            .number()
+            .int()
+            .min(40, problem("atLeast", { count: 40 }))
+            .max(60, problem("atMost", { count: 60 }))
+            .default(40),
+        /** A small platform in the middle of the ring. */
+        middle: z.boolean().default(true),
+        /** Now and then a twist for everybody: speed, a bonus item. */
+        twists: z.boolean().default(true),
+        /** Minutes until the void starts rising, so it always ends; 0 never. */
+        voidAfter: z
+            .number()
+            .int()
+            .min(0, problem("atLeast", { count: 0 }))
+            .max(15, problem("atMost", { count: 15 }))
+            .default(PILLARS_VOID_AFTER)
+    }),
+    "knockback-brawl": z.object({
+        place: placeSchema.default({ mode: "players" }),
+        /** The Knockback level on everybody's stick: 255 sends a player out of
+         *  sight with one blow. */
+        knockback: z
+            .number()
+            .int()
+            .min(1, problem("atLeast", { count: 1 }))
+            .max(255, problem("atMost", { count: 255 }))
+            .default(5)
     })
 } as const satisfies Record<EventKind, z.ZodTypeAny>;
 
@@ -812,8 +1137,51 @@ export const presetSchema = z
         presetBase.extend({
             kind: z.literal("boss-fishing"),
             options: optionsSchemas["boss-fishing"]
+        }),
+        presetBase.extend({
+            kind: z.literal("nether-maze"),
+            options: optionsSchemas["nether-maze"]
+        }),
+        presetBase.extend({ kind: z.literal("acid-rain"), options: optionsSchemas["acid-rain"] }),
+        presetBase.extend({
+            kind: z.literal("elytra-race"),
+            options: optionsSchemas["elytra-race"]
+        }),
+        presetBase.extend({
+            kind: z.literal("downhill-race"),
+            options: optionsSchemas["downhill-race"]
+        }),
+        presetBase.extend({ kind: z.literal("impostor"), options: optionsSchemas.impostor }),
+        presetBase.extend({
+            kind: z.literal("glass-bridge"),
+            options: optionsSchemas["glass-bridge"]
+        }),
+        presetBase.extend({
+            kind: z.literal("tug-of-war"),
+            options: optionsSchemas["tug-of-war"]
+        }),
+        presetBase.extend({
+            kind: z.literal("pillars"),
+            options: optionsSchemas["pillars"]
+        }),
+        presetBase.extend({
+            kind: z.literal("knockback-brawl"),
+            options: optionsSchemas["knockback-brawl"]
         })
     ])
+    .superRefine((value, context) => {
+        // An impostor game below four is refused here, not only played as four.
+        if (
+            value.kind === "impostor" &&
+            value.minPlayers !== undefined &&
+            value.minPlayers < IMPOSTOR_FLOOR
+        )
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["minPlayers"],
+                message: problem("atLeast", { count: IMPOSTOR_FLOOR })
+            });
+    })
     .transform((value) => value as EventPreset);
 
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -882,11 +1250,29 @@ export type RandomEvents = z.infer<typeof randomSchema>;
  * value an operator chooses later, even one that happens to be an old default,
  * is theirs.
  */
-export const DEFAULTS_VERSION = 3;
+export const DEFAULTS_VERSION = 16;
 
 /** Events saved before this were brought up to their kind's defaults once
  *  (`toKindDefaults`). */
 const KIND_DEFAULTS_SINCE = 2;
+
+/** Hide and seek saved before this was given `OLD_HIDE_SECONDS` to hide, and is
+ *  brought up to `HIDE_SECONDS` once (`toHideSeconds`). */
+const HIDE_SECONDS_SINCE = 8;
+/** Hide and seek saved before this was given `LATER_HIDE_SECONDS`, and is
+ *  brought up to `HIDE_SECONDS` once, and its whole length becomes a time to
+ *  seek (`toSeekMinutes`); a king of the ring saved before it was
+ *  given `OLD_RING_RADIUS`, and is brought up to `RING_RADIUS` once
+ *  (`toRingRadius`). */
+const LATER_HIDE_SECONDS_SINCE = 10;
+
+/** A meteor shower saved before this was paid the steady-work prizes
+ *  (`STANDARD`), and is brought up to its own once (`toMeteorPrizes`). */
+const METEOR_PRIZES_SINCE = 9;
+
+/** Pillars saved before this were given the slower pace (`OLD_PILLARS_*`), and
+ *  are brought up to the new one once, value by value (`toPillarsPace`). */
+const PILLARS_PACE_SINCE = 15;
 
 /**
  * The defaults version each kind joined the catalog at. A server whose events
@@ -906,7 +1292,16 @@ const KIND_SINCE: Partial<Readonly<Record<EventKind, number>>> = {
     "sky-wars": 3,
     "village-defense": 3,
     bingo: 3,
-    "boss-fishing": 3
+    "boss-fishing": 3,
+    "nether-maze": 4,
+    "acid-rain": 5,
+    "elytra-race": 6,
+    "downhill-race": 7,
+    impostor: 11,
+    "glass-bridge": 12,
+    "tug-of-war": 13,
+    pillars: 14,
+    "knockback-brawl": 16
 };
 
 export const settingsSchema = z.object({
@@ -938,6 +1333,14 @@ export const eventsConfigSchema = z
             .default([])
     })
     .superRefine((value, context) => {
+        value.presets.forEach((preset, index) => {
+            if (RETIRED_KINDS.includes(preset.kind))
+                context.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["presets", index, "kind"],
+                    message: problem("kindRetired")
+                });
+        });
         const ids = new Set(value.presets.map((preset) => preset.id));
         value.schedules.forEach((entry, index) => {
             if (!ids.has(entry.presetId)) {
@@ -993,7 +1396,16 @@ export const KIND_NAMES: Readonly<Record<EventKind, Readonly<Record<Language, st
     "sky-wars": { en: "SkyWars", es: "SkyWars" },
     "village-defense": { en: "Villager defense", es: "Defensa del aldeano" },
     bingo: { en: "Bingo rush", es: "Bingo exprés" },
-    "boss-fishing": { en: "Boss fishing", es: "Pesca del jefe" }
+    "boss-fishing": { en: "Boss fishing", es: "Pesca del jefe" },
+    "nether-maze": { en: "Deadly nether maze", es: "Laberintos mortales" },
+    "acid-rain": { en: "Acid rain", es: "Lluvia ácida" },
+    "elytra-race": { en: "Elytra race", es: "Carrera aérea" },
+    "downhill-race": { en: "Downhill boat race", es: "Descenso en barca" },
+    impostor: { en: "Impostor", es: "Impostor" },
+    "glass-bridge": { en: "Glass bridge", es: "Puente frágil" },
+    "tug-of-war": { en: "Tug of war", es: "Tira y afloja" },
+    pillars: { en: "Pillars", es: "Pilares" },
+    "knockback-brawl": { en: "Knockback brawl", es: "Empujones" }
 };
 
 /** What an event of each kind is. Its name and summary on a screen are the
@@ -1125,6 +1537,42 @@ export const KIND_INFO: Readonly<Record<EventKind, KindInfo>> = {
     "boss-fishing": {
         unit: "catches",
         competitive: true
+    },
+    "nether-maze": {
+        unit: "rooms",
+        competitive: true
+    },
+    "acid-rain": {
+        unit: "points",
+        competitive: true
+    },
+    "elytra-race": {
+        unit: "rings",
+        competitive: true
+    },
+    "downhill-race": {
+        unit: "gates",
+        competitive: true
+    },
+    impostor: {
+        unit: "points",
+        competitive: true
+    },
+    "glass-bridge": {
+        unit: "jumps",
+        competitive: true
+    },
+    "tug-of-war": {
+        unit: "points",
+        competitive: true
+    },
+    pillars: {
+        unit: "points",
+        competitive: true
+    },
+    "knockback-brawl": {
+        unit: "points",
+        competitive: true
     }
 };
 
@@ -1181,6 +1629,15 @@ const STANDARD: Rewards = {
     everyone: prize(0, ["experience_bottle", 4])
 };
 
+/** A meteor shower: a race across the map for ore, paid like a fight - the
+ *  steady-work prizes it had were too little for the run it is. */
+const METEOR: Rewards = {
+    first: prize(8, ["diamond", 4], ["golden_apple", 2]),
+    second: prize(5, ["diamond", 2], ["golden_apple", 1]),
+    third: prize(3, ["diamond", 1], ["experience_bottle", 8]),
+    everyone: prize(0, ["experience_bottle", 6])
+};
+
 /** A fight: a night out among monsters, a duel. */
 const HARD: Rewards = {
     first: prize(8, ["diamond", 3], ["golden_apple", 2]),
@@ -1227,7 +1684,7 @@ export const DEFAULT_PRIZES: Readonly<Record<EventKind, Rewards>> = {
     "rare-catch": FOUND_IT,
     "xp-boost": NO_REWARDS,
     waves: EPIC,
-    "meteor-shower": STANDARD,
+    "meteor-shower": METEOR,
     parkour: QUICK,
     spleef: QUICK,
     "team-duel": HARD,
@@ -1241,7 +1698,16 @@ export const DEFAULT_PRIZES: Readonly<Record<EventKind, Rewards>> = {
     "sky-wars": HARD,
     "village-defense": EPIC,
     bingo: STANDARD,
-    "boss-fishing": STANDARD
+    "boss-fishing": STANDARD,
+    "nether-maze": STANDARD,
+    "acid-rain": STANDARD,
+    "elytra-race": STANDARD,
+    "downhill-race": QUICK,
+    impostor: STANDARD,
+    "glass-bridge": QUICK,
+    "tug-of-war": QUICK,
+    pillars: HARD,
+    "knockback-brawl": QUICK
 };
 
 /** The names a king of the ring was given by default while it was a hill, and
@@ -1289,7 +1755,16 @@ export const DEFAULT_MINUTES: Readonly<Record<EventKind, number>> = {
     "sky-wars": 8,
     "village-defense": 10,
     bingo: 15,
-    "boss-fishing": 10
+    "boss-fishing": 10,
+    "nether-maze": 6,
+    "acid-rain": 6,
+    "elytra-race": 8,
+    "downhill-race": 5,
+    impostor: 15,
+    "glass-bridge": 10,
+    "tug-of-war": 4,
+    pillars: 5,
+    "knockback-brawl": 5
 };
 
 /** What every kind ran for before `DEFAULT_MINUTES`: an event still on exactly
@@ -1308,6 +1783,7 @@ export function oldDefaultMinutes(kind: EventKind): number {
 export function migratePreset(entry: unknown): unknown {
     if (typeof entry !== "object" || entry === null) return entry;
     const named = entry as { kind?: unknown; name?: unknown };
+    if (named.kind === "parkour") return everyShape(entry);
     if (named.kind !== "king-of-the-hill") return entry;
     // Named "King of the hill" when it was added, before it became a ring
     // floating in the air: the name it was given, not one anybody chose.
@@ -1326,9 +1802,29 @@ export function migratePreset(entry: unknown): unknown {
     return { ...raw, minutes: HILL_MINUTES };
 }
 
+/**
+ * A parkour saved before every shape was a new event's default, still on the
+ * two it was given then, takes every shape: those two were nobody's choice. One
+ * saved since carries `shapesRevision`, and keeps the shapes it was given.
+ */
+function everyShape(entry: object): object {
+    const options = (entry as { options?: unknown }).options;
+    if (typeof options !== "object" || options === null || "shapesRevision" in options)
+        return entry;
+    const shapes = (options as { shapes?: unknown }).shapes;
+    const old =
+        shapes === undefined ||
+        (Array.isArray(shapes) &&
+            shapes.length === PARKOUR_SHAPES_BEFORE.length &&
+            PARKOUR_SHAPES_BEFORE.every((shape) => shapes.includes(shape)));
+    return old ? { ...entry, options: { ...options, shapes: [...PARKOUR_SHAPES] } } : entry;
+}
+
 /** A new event of one kind, as the screen adds it. */
 export function newPreset(kind: EventKind, id: string, name = KIND_NAMES[kind].en): EventPreset {
-    const options = optionsSchemas[kind].parse({}) as EventOptions<EventKind>;
+    const options = optionsSchemas[kind].parse(
+        kind === "parkour" ? { shapes: [...PARKOUR_SHAPES] } : {}
+    ) as EventOptions<EventKind>;
     return {
         id,
         kind,
@@ -1412,6 +1908,70 @@ function readPresets(list: unknown): { preset: EventPreset; reset: string[] }[] 
     });
 }
 
+/** A hide and seek still on a time to hide every one was given before
+ *  `HIDE_SECONDS` (`from`), given that instead. */
+function toHideSeconds(preset: EventPreset, from: number): EventPreset {
+    if (preset.kind !== "hide-and-seek") return preset;
+    const options = preset.options as EventOptions<"hide-and-seek">;
+    if (options.hideSeconds !== from) return preset;
+    return { ...preset, options: { ...options, hideSeconds: HIDE_SECONDS } } as EventPreset;
+}
+
+/** A hide and seek saved when its `minutes` were the whole run, the hiding
+ *  included: on the default length it seeks for as long as its arena's size
+ *  calls for; on a length somebody chose, it keeps that whole length - the
+ *  hiding it had taken off it is the time to seek. Run before the time to hide
+ *  moves, so the length is the one it was played for. */
+function toSeekMinutes(preset: EventPreset): EventPreset {
+    if (preset.kind !== "hide-and-seek") return preset;
+    const options = preset.options as EventOptions<"hide-and-seek">;
+    if (preset.minutes === DEFAULT_MINUTES["hide-and-seek"])
+        return { ...preset, options: { ...options, seekMinutes: "auto" } } as EventPreset;
+    const seekMinutes = Math.min(
+        SEEK_MINUTES.max,
+        Math.max(SEEK_MINUTES.min, Math.round((preset.minutes * 60 - options.hideSeconds) / 60))
+    );
+    return { ...preset, options: { ...options, seekMinutes } } as EventPreset;
+}
+
+/** A king of the ring (fists only) still on the circle every one was given
+ *  before `RING_RADIUS`, given that instead. One walked to keeps its own. */
+function toRingRadius(preset: EventPreset): EventPreset {
+    if (preset.kind !== "king-of-the-hill") return preset;
+    const options = preset.options as EventOptions<"king-of-the-hill">;
+    if (!options.fistsOnly || options.radius !== OLD_RING_RADIUS) return preset;
+    return { ...preset, options: { ...options, radius: RING_RADIUS } } as EventPreset;
+}
+
+/** A meteor shower still on exactly the steady-work prizes it used to have,
+ *  given its own - one whose prizes the operator changed keeps them. */
+export function toMeteorPrizes(preset: EventPreset): EventPreset {
+    if (preset.kind !== "meteor-shower" || !same(preset.rewards, STANDARD)) return preset;
+    return { ...preset, rewards: METEOR };
+}
+
+/** A pillars game still on the old pace, value by value, given the new one:
+ *  an item every `OLD_PILLARS_INTERVAL` seconds, the void after
+ *  `OLD_PILLARS_VOID_AFTER` minutes, `OLD_PILLARS_MINUTES` in all. A value the
+ *  operator changed stays theirs. */
+export function toPillarsPace(preset: EventPreset): EventPreset {
+    if (preset.kind !== "pillars") return preset;
+    const options = preset.options as EventOptions<"pillars">;
+    return {
+        ...preset,
+        minutes: preset.minutes === OLD_PILLARS_MINUTES ? DEFAULT_MINUTES.pillars : preset.minutes,
+        options: {
+            ...options,
+            interval:
+                options.interval === OLD_PILLARS_INTERVAL ? PILLARS_INTERVAL : options.interval,
+            voidAfter:
+                options.voidAfter === OLD_PILLARS_VOID_AFTER
+                    ? PILLARS_VOID_AFTER
+                    : options.voidAfter
+        }
+    } as EventPreset;
+}
+
 /** The name the first events gave a horde defense. */
 const BRITISH_HORDE_NAME = "Horde defence";
 
@@ -1449,6 +2009,32 @@ export function toKindDefaults(preset: EventPreset): EventPreset {
     return next;
 }
 
+/**
+ * A saved event of a retired kind as the kind that replaced it, so its
+ * schedules and its place in the draw stay: the same id, a name somebody chose,
+ * whether it is on, its length, players and prizes, where it is held and how
+ * high. What only the old kind had - its laps, a least score counted in them -
+ * is the new kind's default. Any other event as it is.
+ */
+function replaceRetired(preset: EventPreset): EventPreset {
+    if (!(preset.kind in REPLACED_BY)) return preset;
+    const kind = REPLACED_BY[preset.kind as keyof typeof REPLACED_BY];
+    const old = preset.options as EventOptions<"boat-race">;
+    const fresh = newPreset(kind, preset.id);
+    const language = LANGUAGES.find((one) => KIND_NAMES[preset.kind][one] === preset.name);
+    const candidate = {
+        ...fresh,
+        name: language ? KIND_NAMES[kind][language] : preset.name,
+        enabled: preset.enabled,
+        minutes: preset.minutes,
+        minPlayers: preset.minPlayers,
+        rewards: preset.rewards,
+        options: { ...fresh.options, place: old.place, height: old.height }
+    };
+    const read = presetSchema.safeParse(candidate);
+    return read.success ? read.data : { ...fresh, name: candidate.name };
+}
+
 /** The value that comes up most often, the first of a tie; null for none. */
 function mostCommon(values: readonly number[]): number | null {
     const counts = new Map<number, number>();
@@ -1463,7 +2049,7 @@ function mostCommon(values: readonly number[]): number | null {
 export function defaultEventsConfig(language: Language = "en"): EventsConfig {
     return {
         settings: settingsSchema.parse({}),
-        presets: EVENT_KINDS.map((kind) =>
+        presets: OFFERED_KINDS.map((kind) =>
             newPreset(kind, `default-${kind}`, KIND_NAMES[kind][language])
         ),
         schedules: []
@@ -1513,14 +2099,26 @@ export function readEventsConfig(
     // One that no longer reads whole keeps every part that does, the rest
     // back to its kind's defaults (`repairPreset`), rather than vanishing
     // from the list and the draw with nothing to say so.
-    const kept = readPresets(value.presets).map(({ preset }) =>
-        saved < KIND_DEFAULTS_SINCE ? toKindDefaults(preset) : preset
-    );
+    const kept = readPresets(value.presets)
+        .map(({ preset }) =>
+            replaceRetired(saved < KIND_DEFAULTS_SINCE ? toKindDefaults(preset) : preset)
+        )
+        .map((preset) => (saved < LATER_HIDE_SECONDS_SINCE ? toSeekMinutes(preset) : preset))
+        .map((preset) =>
+            saved < HIDE_SECONDS_SINCE ? toHideSeconds(preset, OLD_HIDE_SECONDS) : preset
+        )
+        .map((preset) =>
+            saved < LATER_HIDE_SECONDS_SINCE
+                ? toRingRadius(toHideSeconds(preset, LATER_HIDE_SECONDS))
+                : preset
+        )
+        .map((preset) => (saved < METEOR_PRIZES_SINCE ? toMeteorPrizes(preset) : preset))
+        .map((preset) => (saved < PILLARS_PACE_SINCE ? toPillarsPace(preset) : preset));
     // Every kind this server's events were saved before, once, named in the
     // language its players read.
     const had = new Set(kept.map((preset) => preset.kind));
     const taken = new Set(kept.map((preset) => preset.id));
-    const added = EVENT_KINDS.filter((kind) => (KIND_SINCE[kind] ?? 1) > saved && !had.has(kind))
+    const added = OFFERED_KINDS.filter((kind) => (KIND_SINCE[kind] ?? 1) > saved && !had.has(kind))
         .slice(0, Math.max(0, EVENTS_AT_MOST - kept.length))
         .map((kind) => {
             let id = `default-${kind}`;
@@ -1599,8 +2197,18 @@ export function minPlayersOf(preset: EventPreset): number {
 }
 
 export function defaultMinPlayers(kind: EventKind): number {
-    if (kind === "build-battle") return BUILD_BATTLE_FLOOR;
+    if (playersFloor(kind) > 1) return playersFloor(kind);
     return KIND_INFO[kind].competitive ? 2 : 1;
+}
+
+/** The fewest players a kind can be played by at all, whatever the event says:
+ *  a build battle's three (`BUILD_BATTLE_FLOOR`), an impostor game's four - one
+ *  impostor among three crew (`IMPOSTOR_FLOOR`). The editor refuses less, and
+ *  fewer joining calls the event off. */
+export function playersFloor(kind: EventKind): number {
+    if (kind === "build-battle") return BUILD_BATTLE_FLOOR;
+    if (kind === "impostor") return IMPOSTOR_FLOOR;
+    return 1;
 }
 
 /** A build battle is voted on by the others: with two, each vote is for the
@@ -1643,7 +2251,16 @@ export const DEFAULT_MIN_SCORE: Readonly<Record<EventKind, number>> = {
     "sky-wars": 1,
     "village-defense": 3,
     bingo: 3,
-    "boss-fishing": 2
+    "boss-fishing": 2,
+    "nether-maze": 1,
+    "acid-rain": 1,
+    "elytra-race": 1,
+    "downhill-race": 1,
+    impostor: 10,
+    "glass-bridge": 1,
+    "tug-of-war": 10,
+    pillars: 1,
+    "knockback-brawl": 1
 };
 
 /** Whether the minimum is something an operator can set for this event. A
@@ -1667,9 +2284,25 @@ export function minScoreOf(preset: EventPreset): number {
  * Whether the event happens on the surface of the Overworld - a chest, a boss, a
  * circle, a finish line, a night - and so only counts the players who are there.
  * A player in the Nether cannot reach a chest in the Overworld, and a mining
- * rush or a trivia game does not care where anybody is.
+ * rush or a trivia game does not care where anybody is. An event held in the
+ * sky takes its players up from whichever world they are in and sends them back
+ * there after, so it counts them all (`plan.playersFor`).
  */
+/**
+ * Which players an event counts, as the `overworld` select of the lines that
+ * say it is waiting for more: `yes` those in the Overworld, `sky` everybody but
+ * only once somebody is in the Overworld to hold it near (a sky event with no
+ * fixed spot, `plan.playersFor`), `no` everybody.
+ */
+export function countedWhere(preset: EventPreset): "yes" | "sky" | "no" {
+    if (needsOverworld(preset)) return "yes";
+    if (heldWhere(preset) !== "sky") return "no";
+    const place = (preset.options as { place?: { mode: string } }).place;
+    return place?.mode === "fixed" ? "no" : "sky";
+}
+
 export function needsOverworld(preset: EventPreset): boolean {
+    if (heldWhere(preset) === "sky") return false;
     switch (preset.kind) {
         case "supply-drop":
         case "world-boss":
@@ -1678,11 +2311,6 @@ export function needsOverworld(preset: EventPreset): boolean {
         case "treasure-hunt":
         case "waves":
         case "meteor-shower":
-        case "parkour":
-        case "spleef":
-        case "tnt-run":
-        case "boat-race":
-        case "dropper":
         case "village-defense":
             return true;
         case "explorer":
@@ -1771,6 +2399,10 @@ export function readyToPlay(run: {
         case "tnt-run":
         case "boat-race":
         case "dropper":
+        case "nether-maze":
+        case "acid-rain":
+        case "elytra-race":
+        case "downhill-race":
             // Once everybody brought in is there and the start given (`arrival`).
             return (run.stage?.racers.length ?? 0) > 0 && (run.stage?.goAt ?? null) !== null;
         case "team-duel":
@@ -1779,11 +2411,44 @@ export function readyToPlay(run: {
         case "hide-and-seek":
         case "hot-potato":
         case "sky-wars":
+        case "pillars":
+        case "impostor":
+        case "glass-bridge":
+        case "tug-of-war":
+        case "knockback-brawl":
             // The arena writes its own start when everybody is in it.
             return run.readyAt !== null;
         default:
             return true;
     }
+}
+
+/**
+ * How long a run is played once it starts, in seconds, for `players` who
+ * joined (0 before anybody has: the smallest house). Hide and seek is the time
+ * to hide and then the time to seek; build battle the build and the vote; a
+ * glass bridge in turns at least every walker's whole turn; everything else
+ * its minutes.
+ */
+export function playSeconds(preset: EventPreset, players = 0): number {
+    if (preset.kind === "hide-and-seek") {
+        const options = preset.options as EventOptions<"hide-and-seek">;
+        const seek =
+            options.seekMinutes === "auto"
+                ? SEEK_MINUTES_BY_ROOMS[houseRooms(players, options.house)]!
+                : options.seekMinutes;
+        return options.hideSeconds + seek * 60;
+    }
+    if (preset.kind === "build-battle") {
+        const options = preset.options as EventOptions<"build-battle">;
+        return preset.minutes * 60 + options.voteSeconds;
+    }
+    if (preset.kind === "glass-bridge") {
+        const options = preset.options as EventOptions<"glass-bridge">;
+        if (options.mode === "turns")
+            return Math.max(preset.minutes * 60, players * options.steps * options.turnSeconds);
+    }
+    return preset.minutes * 60;
 }
 
 export function runMinutes(preset: EventPreset): number {
@@ -1809,6 +2474,8 @@ export function runMinutes(preset: EventPreset): number {
         const options = preset.options as EventOptions<"gathering">;
         return options.rounds * options.roundMinutes;
     }
+    if (preset.kind === "hide-and-seek")
+        return Math.ceil(playSeconds(preset, Number.POSITIVE_INFINITY) / 60);
     return preset.minutes;
 }
 
@@ -1847,6 +2514,20 @@ export function takesJoiners(preset: EventPreset): boolean {
     return playsOnStage(preset) || playsInArena(preset);
 }
 
+/** A race that lets a player in after its "Go!" as well as through the
+ *  countdown (`stage-service.admit`): a spleef, a TNT run, an acid rain and an
+ *  arena's sides are made once, when it starts. */
+export function joinsWhileOn(preset: EventPreset): boolean {
+    return (
+        preset.kind === "parkour" ||
+        preset.kind === "dropper" ||
+        preset.kind === "boat-race" ||
+        preset.kind === "downhill-race" ||
+        preset.kind === "nether-maze" ||
+        preset.kind === "elytra-race"
+    );
+}
+
 /** Played on a stage built in the sky for each to play alone - a parkour
  *  course, a spleef or TNT run floor, an ice track, a dropper's shaft
  *  (`kinds/stage-service.ts`). */
@@ -1856,7 +2537,11 @@ export function playsOnStage(preset: EventPreset): boolean {
         preset.kind === "spleef" ||
         preset.kind === "tnt-run" ||
         preset.kind === "boat-race" ||
-        preset.kind === "dropper"
+        preset.kind === "dropper" ||
+        preset.kind === "nether-maze" ||
+        preset.kind === "acid-rain" ||
+        preset.kind === "elytra-race" ||
+        preset.kind === "downhill-race"
     );
 }
 
@@ -1870,6 +2555,11 @@ export function playsInArena(preset: EventPreset): boolean {
         preset.kind === "hide-and-seek" ||
         preset.kind === "hot-potato" ||
         preset.kind === "sky-wars" ||
+        preset.kind === "pillars" ||
+        preset.kind === "impostor" ||
+        preset.kind === "glass-bridge" ||
+        preset.kind === "tug-of-war" ||
+        preset.kind === "knockback-brawl" ||
         hillFistsOnly(preset)
     );
 }
@@ -1881,7 +2571,15 @@ export function playsInArena(preset: EventPreset): boolean {
 export const FINISH_BASE = 100_000;
 
 /** The races scored that way: a finish as its time, short of it as progress. */
-const RACES: readonly EventKind[] = ["parkour", "boat-race", "dropper"];
+const RACES: readonly EventKind[] = [
+    "parkour",
+    "boat-race",
+    "dropper",
+    "nether-maze",
+    "elytra-race",
+    "downhill-race",
+    "glass-bridge"
+];
 
 /** How long a race took, in seconds, when the score is a finish; null for a
  *  score that is progress, or a kind that is not a race. */
@@ -1890,24 +2588,22 @@ export function finishedIn(kind: EventKind, score: number): number | null {
     return FINISH_BASE - score;
 }
 
-export function stashesFirst(preset: EventPreset): boolean {
-    return preset.kind === "sky-wars";
+/** An acid rain's place is scored in steps of this, its dryness under it
+ *  (`kinds/acid-rain` `scoreOf`). */
+export const ACID_PLACE = 1000;
+
+/** An acid rain's score taken apart: its place, and how dry it ended. */
+export function acidParts(score: number): { place: number; dry: number } {
+    return { place: Math.floor(score / ACID_PLACE), dry: score % ACID_PLACE };
 }
 
-/** Whether a version is at least another. A snapshot is taken as recent; one
- *  that cannot be read at all as unknown, which is not at least anything. */
-export function versionAtLeast(version: string | null, wanted: readonly number[]): boolean {
-    if (version === null) return false;
-    const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version);
-    if (!match) return true;
-    const have = [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
-    for (let index = 0; index < wanted.length; index += 1) {
-        const left = have[index] ?? 0;
-        const right = wanted[index] ?? 0;
-        if (left !== right) return left > right;
-    }
-    return true;
+export function stashesFirst(preset: EventPreset): boolean {
+    return (
+        preset.kind === "sky-wars" || preset.kind === "pillars" || preset.kind === "knockback-brawl"
+    );
 }
+
+export { versionAtLeast };
 
 /** Why an event cannot be played on a server, in the screen's words
  *  (`events.incompatible.<why>`): what it needs, and from which version. */
@@ -1950,6 +2646,8 @@ export function incompatibility(
     const lacks = (since: readonly number[] | undefined) =>
         since !== undefined && !versionAtLeast(version, since);
     if (stashesFirst(preset) && lacks([1, 17])) return { why: "items", needs: "1.17" };
+    const since = needsVersion(preset);
+    if (since && lacks(since)) return { why: "arena", needs: written(since) };
     if (playsInArena(preset) && lacks([1, 16])) return { why: "arena", needs: "1.16" };
     const options = preset.options as {
         loot?: (typeof LOOT_TABLES)[number];
@@ -1974,10 +2672,23 @@ export function incompatibility(
     return null;
 }
 
+/** The version a kind needs of the game itself, beyond what every event of its
+ *  sort does: an acid rain's drops land on the highest block under its roof,
+ *  which `spreadplayers` can only be told from 1.17, and an elytra race puts
+ *  its elytra on with `item replace`, 1.17's too. Null when none. */
+export function needsVersion(preset: EventPreset): readonly number[] | null {
+    return preset.kind === "acid-rain" || preset.kind === "elytra-race" ? [1, 17] : null;
+}
+
 /** Played in an arena until one player is left: ranked by the order they went
  *  out in, so anybody who took part at all is ranked. */
 export function lastStanding(preset: EventPreset): boolean {
-    return preset.kind === "hot-potato" || preset.kind === "sky-wars";
+    return (
+        preset.kind === "hot-potato" ||
+        preset.kind === "sky-wars" ||
+        preset.kind === "pillars" ||
+        preset.kind === "knockback-brawl"
+    );
 }
 
 /**
@@ -2073,7 +2784,19 @@ export const WORLD_NEEDS: Readonly<Record<EventKind, WorldNeeds>> = {
     "sky-wars": { time: "day", weather: "clear" },
     "village-defense": { time: "night", weather: "clear" },
     bingo: { time: null, weather: null },
-    "boss-fishing": { time: null, weather: null }
+    "boss-fishing": { time: null, weather: null },
+    "nether-maze": { time: "day", weather: "clear" },
+    // Its rain is the event's own, over its arena alone: the world's weather
+    // is every player's, and is left as it is. Held in the day like every
+    // stage, so the arena can be seen.
+    "acid-rain": { time: "day", weather: null },
+    "elytra-race": { time: "day", weather: "clear" },
+    "downhill-race": { time: "day", weather: "clear" },
+    impostor: { time: "day", weather: "clear" },
+    "glass-bridge": { time: "day", weather: "clear" },
+    "tug-of-war": { time: "day", weather: "clear" },
+    pillars: { time: "day", weather: "clear" },
+    "knockback-brawl": { time: "day", weather: "clear" }
 };
 
 export function worldNeeds(preset: Pick<EventPreset, "kind">): WorldNeeds {
@@ -2096,21 +2819,19 @@ export function countdownSecondsFor(preset: EventPreset, settings: EventSettings
  *  battle voted on by the others - or for any competition with prizes. */
 /** The fewest an event that takes joiners can be played by at all. */
 function joinersFloor(preset: EventPreset): number {
-    return preset.kind === "build-battle" ? BUILD_BATTLE_FLOOR : 1;
+    return playersFloor(preset.kind);
 }
 
 export function joinersNeeded(preset: EventPreset): number {
     const floor =
         preset.kind === "spleef" ||
         preset.kind === "tnt-run" ||
+        preset.kind === "acid-rain" ||
         playsInArena(preset) ||
         awardsPrizes(preset)
             ? PRIZE_COMPETITION_FLOOR
             : 1;
-    return Math.max(
-        preset.kind === "build-battle" ? BUILD_BATTLE_FLOOR : floor,
-        minPlayersOf(preset)
-    );
+    return Math.max(floor, playersFloor(preset.kind), minPlayersOf(preset));
 }
 
 /** The events that bring mobs up near the players, and so hold mob griefing
@@ -2125,13 +2846,17 @@ export function summonsMobs(preset: EventPreset): boolean {
 /** The events players fight each other in, which a server with PvP off cannot run. */
 export function needsPvp(preset: EventPreset): boolean {
     // Pushing is punching: with PvP off, nobody on the hill could move anybody.
-    // A flag is defended, a hider found and a potato passed with a blow too.
+    // A flag is defended, a hider found and a potato passed with a blow too,
+    // and an impostor kills with one.
     return (
         preset.kind === "team-duel" ||
         preset.kind === "capture-the-flag" ||
         preset.kind === "hide-and-seek" ||
         preset.kind === "hot-potato" ||
         preset.kind === "sky-wars" ||
+        preset.kind === "pillars" ||
+        preset.kind === "knockback-brawl" ||
+        preset.kind === "impostor" ||
         hillFistsOnly(preset)
     );
 }

@@ -24,7 +24,8 @@ import {
     SegmentedControl,
     Select,
     Switch,
-    Textarea
+    Textarea,
+    useResetOnOpen
 } from "@polaris/ui";
 import * as catalog from "../../lib/minecraft/events/catalog";
 import { TreasureHuntOptions } from "./event-options-treasure-hunt";
@@ -35,13 +36,22 @@ import { BuildBattleFields, TeamDuelFields } from "./event-options-arena";
 import { ItemSlots } from "./item-slots";
 import { WorldBossOptions } from "./event-options-world-boss";
 import {
+    AcidRainFields,
     BoatRaceFields,
     CaptureTheFlagFields,
+    DownhillRaceFields,
     DropperFields,
+    ElytraRaceFields,
+    GlassBridgeFields,
     HideAndSeekFields,
     HotPotatoFields,
+    ImpostorFields,
+    NetherMazeFields,
+    PillarsFields,
     SkyWarsFields,
-    TntRunFields
+    TntRunFields,
+    TugOfWarFields,
+    KnockbackBrawlFields
 } from "./event-options-sky";
 import { BingoFields, BossFishingFields, VillageDefenseFields } from "./event-options-anywhere";
 
@@ -86,7 +96,10 @@ const SHAPE_LABELS: Readonly<
     Record<(typeof catalog.PARKOUR_SHAPES)[number], GameKey<"minecraft">>
 > = {
     rows: "editor.labels.parkourShape.rows",
-    tower: "editor.labels.parkourShape.tower"
+    tower: "editor.labels.parkourShape.tower",
+    line: "editor.labels.parkourShape.line",
+    snake: "editor.labels.parkourShape.snake",
+    spiral: "editor.labels.parkourShape.spiral"
 };
 
 const SPLEEF_LABELS: Readonly<
@@ -292,7 +305,7 @@ function RewardEditor({
                 }}
             />
             <div className="flex flex-wrap items-center gap-2">
-                <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+                <label className="ms-auto flex items-center gap-2 text-xs text-muted-foreground">
                     {t("editor.levels")}
                     <Input
                         className="w-20"
@@ -878,6 +891,19 @@ function OptionsFields({
                             aria-label={t("editor.madeOf")}
                         />
                     </Field>
+                    <label className="flex items-center justify-between gap-3 text-sm">
+                        <span className="min-w-0">
+                            <span className="font-medium">{t("editor.meteorInfection")}</span>
+                            <span className="block text-xs text-muted-foreground">
+                                {t("editor.meteorInfectionHint")}
+                            </span>
+                        </span>
+                        <Switch
+                            checked={value.infection}
+                            onChange={(infection) => onChange({ ...value, infection })}
+                            aria-label={t("editor.meteorInfection")}
+                        />
+                    </label>
                 </>
             );
         }
@@ -1103,10 +1129,42 @@ function OptionsFields({
                     issues={issues}
                 />
             );
+        case "downhill-race":
+            return (
+                <DownhillRaceFields
+                    value={preset.options as catalog.EventOptions<"downhill-race">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
         case "dropper":
             return (
                 <DropperFields
                     value={preset.options as catalog.EventOptions<"dropper">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "nether-maze":
+            return (
+                <NetherMazeFields
+                    value={preset.options as catalog.EventOptions<"nether-maze">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "elytra-race":
+            return (
+                <ElytraRaceFields
+                    value={preset.options as catalog.EventOptions<"elytra-race">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "acid-rain":
+            return (
+                <AcidRainFields
+                    value={preset.options as catalog.EventOptions<"acid-rain">}
                     onChange={onChange}
                     issues={issues}
                 />
@@ -1135,10 +1193,50 @@ function OptionsFields({
                     issues={issues}
                 />
             );
+        case "glass-bridge":
+            return (
+                <GlassBridgeFields
+                    value={preset.options as catalog.EventOptions<"glass-bridge">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "tug-of-war":
+            return (
+                <TugOfWarFields
+                    value={preset.options as catalog.EventOptions<"tug-of-war">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "impostor":
+            return (
+                <ImpostorFields
+                    value={preset.options as catalog.EventOptions<"impostor">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
         case "sky-wars":
             return (
                 <SkyWarsFields
                     value={preset.options as catalog.EventOptions<"sky-wars">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "knockback-brawl":
+            return (
+                <KnockbackBrawlFields
+                    value={preset.options as catalog.EventOptions<"knockback-brawl">}
+                    onChange={onChange}
+                    issues={issues}
+                />
+            );
+        case "pillars":
+            return (
+                <PillarsFields
+                    value={preset.options as catalog.EventOptions<"pillars">}
                     onChange={onChange}
                     issues={issues}
                 />
@@ -1191,6 +1289,9 @@ export function EventEditor({
 }) {
     const t = useGameText("minecraft");
     const [draft, setDraft] = useState<catalog.EventPreset>(saved);
+    useResetOnOpen(open, () => {
+        setDraft(saved);
+    });
     const checked = useMemo(() => catalog.presetSchema.safeParse(draft), [draft]);
     const issues = checked.success ? [] : checked.error.issues;
     const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
@@ -1204,11 +1305,11 @@ export function EventEditor({
         <Dialog open={open} onOpenChange={onOpenChange}>
             <DialogContent className="w-[min(40rem,95vw)] max-w-[min(40rem,95vw)]">
                 <div className="flex flex-col gap-4">
-                    <DialogHeader className="pr-8">
+                    <DialogHeader className="pe-8">
                         <DialogTitle>{kindLabel(t, draft.kind)}</DialogTitle>
                         <DialogDescription>{kindSummary(t, draft.kind)}</DialogDescription>
                     </DialogHeader>
-                    <div className="grid gap-3 sm:grid-cols-[1fr_8rem]">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_8rem]">
                         <Field
                             label={t("editor.name")}
                             hint={t("editor.whatPlayersSeeInTitles")}
@@ -1223,7 +1324,9 @@ export function EventEditor({
                         {draft.kind !== "trivia" &&
                             draft.kind !== "waves" &&
                             draft.kind !== "village-defense" &&
-                            draft.kind !== "gathering" && (
+                            draft.kind !== "gathering" &&
+                            // Hide and seek sets its time to seek with its options.
+                            draft.kind !== "hide-and-seek" && (
                                 <Field
                                     label={
                                         draft.kind === "build-battle"
@@ -1282,7 +1385,7 @@ export function EventEditor({
                     >
                         <Input
                             type="number"
-                            min={1}
+                            min={catalog.playersFloor(draft.kind)}
                             max={50}
                             className="w-32"
                             value={
@@ -1315,7 +1418,7 @@ export function EventEditor({
                             <p className="text-xs text-muted-foreground">
                                 {t("editor.givenWhenItEndsAnybody")}
                             </p>
-                            <div className="grid gap-2 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                 <RewardEditor
                                     label={t("editor.firstPlace")}
                                     hint={t("editor.tiesShareAPlace")}
@@ -1378,7 +1481,7 @@ export function EventEditor({
 
                     <div className="flex items-center justify-end gap-2">
                         {!checked.success && issues[0] && (
-                            <Problem className="mr-auto" text={issues[0].message} />
+                            <Problem className="me-auto" text={issues[0].message} />
                         )}
                         <Button variant="ghost" onClick={() => onOpenChange(false)}>
                             {t("editor.cancel")}

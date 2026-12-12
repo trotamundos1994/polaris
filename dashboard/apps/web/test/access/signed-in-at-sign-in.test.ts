@@ -39,7 +39,14 @@ vi.mock("@/lib/session", () => ({ resolveSession: async () => session }));
 vi.mock("@/lib/two-factor-challenge", () => ({
     pendingTwoFactorUserId: async () => pendingChallenge
 }));
-vi.mock("@polaris/auth", () => ({ hasAnyUser: async () => true }));
+vi.mock("@polaris/auth", () => ({
+    hasAnyUser: async () => true,
+    listDeviceAccounts: async () => [],
+    deviceAccountRoom: () => 4,
+    MAX_DEVICE_ACCOUNTS: 5
+}));
+vi.mock("@/lib/auth", () => ({ auth: {} }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
 vi.mock("@/lib/connections/oauth", () => ({ connectionSignInOffered: async () => false }));
 vi.mock("@/lib/two-factor-delivery", () => ({
     challengeOptions: async () => ({
@@ -83,7 +90,7 @@ describe("the sign-in page", () => {
         expect(await landing(() => LoginPage({ searchParams: noParams }))).toBe("/");
     });
 
-    it("honours where the link was pointing", async () => {
+    it("honors where the link was pointing", async () => {
         session = { id: "ada" };
         const params = Promise.resolve({ redirect: "/chat" });
         expect(await landing(() => LoginPage({ searchParams: params }))).toBe("/chat");
@@ -93,6 +100,12 @@ describe("the sign-in page", () => {
         session = { id: "ada" };
         const params = Promise.resolve({ redirect: "//example.com" });
         expect(await landing(() => LoginPage({ searchParams: params }))).toBe("/");
+    });
+
+    it("stays put for a signed-in visitor adding another account", async () => {
+        session = { id: "ada" };
+        const params = Promise.resolve({ add: "1" });
+        expect(await landing(() => LoginPage({ searchParams: params }))).toBeNull();
     });
 
     it("sends a half-finished sign-in to the challenge, session or no session", async () => {
@@ -117,7 +130,7 @@ describe("the challenge page", () => {
 
     it("still falls back to the authenticator for somebody who is not signed in", async () => {
         // The challenge cannot be resolved from here, but better-auth may still
-        // honour the cookie. Somebody mid-sign-in keeps the code field.
+        // honor the cookie. Somebody mid-sign-in keeps the code field.
         expect(await landing(() => TwoFactorPage())).toBeNull();
     });
 });

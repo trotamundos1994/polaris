@@ -31,6 +31,7 @@
 
 import * as arena from "./arena";
 import * as stage from "./stage";
+import * as outsiders from "./outsiders";
 import * as duel from "./team-duel";
 import * as catalog from "../catalog";
 import * as build from "./build-battle";
@@ -41,6 +42,8 @@ import * as hillService from "./hill-service";
 import * as hitsService from "./hits-service";
 import * as stashService from "./stash-service";
 import * as pace from "./pace";
+import * as fair from "./fair-start";
+import * as decor from "./arena-decor";
 import * as inServer from "../in-server";
 import * as commands from "../commands";
 import * as speech from "../../speech";
@@ -71,10 +74,14 @@ interface Memory {
     dealt: hits.Tally;
     kills: hits.Tally;
     lastHit: Map<string, number>;
-    shieldedUntil: Map<string, number>;
     tour: number;
     /** The spot the tour stands at for each plot, once found clear. */
     views: Map<number, arena.Spot | null>;
+    /** Who died and has not been seen back up yet, in lower case. */
+    fallen: Set<string>;
+    /** Who the server would not give a respawn spot (offline), in lower
+     *  case, and when to try again. */
+    respawnLater: Map<string, number>;
 }
 
 const memories = new Map<string, Memory>();
@@ -87,9 +94,10 @@ function memoryOf(runId: string): Memory {
             dealt: hits.tally(),
             kills: hits.tally(),
             lastHit: new Map(),
-            shieldedUntil: new Map(),
             tour: -1,
-            views: new Map()
+            views: new Map(),
+            fallen: new Set(),
+            respawnLater: new Map()
         };
         memories.set(runId, memory);
     }
@@ -163,6 +171,7 @@ export async function arenaTick(ctx: KindContext, lines: string[]): Promise<stri
         }
         return null;
     }
+    await keepRespawns(ctx);
     const game = gameOf(ctx.run.preset.kind);
     if (game) return game.tick(ctx, lines);
     if (ctx.run.preset.kind === "team-duel") await duelTick(ctx, lines);
@@ -254,6 +263,29 @@ function fillsFor(run: stored.EventRun, box: stored.Box): { box: stored.Box; blo
         : build.platformFills(box, run.joined.length, plotSize(run));
 }
 
+/**
+ * The season's pieces for an arena about to go up (`arena-decor`): where its
+ * kind says they may go, kept to what its fills leave room for inside its box.
+ * None out of season, and none for a kind that names no place for them. Pure.
+ */
+export function arenaDecor(
+    run: stored.EventRun,
+    box: stored.Box,
+    fills: readonly { box: stored.Box; block: string }[],
+    dressing: decor.Dressing | null
+): decor.Piece[] {
+    if (!dressing) return [];
+    const game = gameOf(run.preset.kind);
+    const spots = game
+        ? (game.decorSpots?.(run, box) ?? [])
+        : run.preset.kind === "team-duel"
+          ? duel.decorSpots(box)
+          : build.decorSpots(box);
+    if (spots.length === 0) return [];
+    const own = fills.map((one) => ({ ...one.box, block: one.block }));
+    return decor.fitted(decor.piecesFor(spots, dressing, game?.decorRules), own, box);
+}
+
 function blocksFor(run: stored.EventRun, box: stored.Box, fills: { block: string }[]): string[] {
     const game = gameOf(run.preset.kind);
     // Bare ids: a block's state (`[facing=north]`) would keep it out of the
@@ -274,7 +306,7 @@ async function raise(ctx: KindContext): Promise<void> {
         await hillService.raiseHill(ctx);
         return;
     }
-    const run = ctx.run;
+    let run = ctx.run;
     const place = run.place;
     if (!place) {
         const game = gameOf(run.preset.kind);
@@ -320,14 +352,52 @@ async function raise(ctx: KindContext): Promise<void> {
         return;
     }
     // Nothing but air: ours to build in, and written down as ours before a
-    // single block goes in.
-    const fills = fillsFor(run, box);
-    const built: stored.Arena = { box, blocks: blocksFor(run, box, fills) };
+    // single block goes in. What the kind needs to know of the server first
+    // is asked now, and kept with the run.
     const game = gameOf(run.preset.kind);
+    if (game?.prepare) {
+        const prepared = await game.prepare(ctx);
+        run = {
+            ...run,
+            game: { ...((run.game as Record<string, unknown> | null) ?? {}), ...prepared }
+        };
+    }
+    // The season read once: its trim in place of the kind's own on the parts
+    // that only frame the game, its pieces kept to what that leaves room for.
+    const dressing = await ctx.dressing().catch(() => null);
+    const fills = decor.trimFills(fillsFor(run, box), game?.trim, dressing);
+    const pieces = arenaDecor(run, box, fills, dressing);
+    // Out of season nothing is added: the list is exactly the kind's own.
+    const trim = dressing ? decor.trimIds(fills.map((one) => one.block)) : { first: [], last: [] };
+    // The batch it goes up in is written down with it, so whatever takes it
+    // down calls that off first - should this process stop waiting for it.
+    const batch = inServer.batchKey();
+    // The box just counted as nothing but air is written down as proved: the
+    // only one its teardown may sweep whole (`arena.teardown`).
+    // The season's pieces listed first: they come down before what holds them.
+    const built: stored.Arena = {
+        box,
+        blocks: [
+            ...new Set([
+                ...trim.first,
+                ...decor.idsOf(pieces),
+                ...blocksFor(run, box, fills),
+                ...trim.last
+            ])
+        ],
+        batch,
+        proved: box
+    };
     // What a kind puts in its chests is marked the way the kit is, so it is
     // read before anything is built - and kept for the kit.
     const marker = game?.decorate ? (run.marker ?? (await kitMarker(ctx))) : run.marker;
-    ctx.run = { ...ctx.run, arena: built, marker, game: game?.built?.(run) ?? ctx.run.game };
+    ctx.run = {
+        ...ctx.run,
+        arena: built,
+        marker,
+        game: game?.built?.(run) ?? ctx.run.game,
+        season: dressing
+    };
     await ctx.persist();
     // Inside the server where the Polaris mod can (`in-server.build`: a block
     // cap a tick); otherwise a paced trip at a time (`pace.buildPacer`). Either
@@ -338,7 +408,9 @@ async function raise(ctx: KindContext): Promise<void> {
         fills.flatMap((one) =>
             arena.slices(one.box).map((piece) => arena.fillKeep(piece, one.block))
         ),
-        (lines) => pace.inTrips([...lines], building, (trip) => ctx.server.sayAll(trip))
+        (lines) => pace.inTrips([...lines], building, (trip) => ctx.server.sayAll(trip)),
+        undefined,
+        batch
     );
     await ctx.server.sayAll([commands.CLEAR_MARK]);
     if (!raised) {
@@ -357,6 +429,8 @@ async function raise(ctx: KindContext): Promise<void> {
         await giveUpSite(ctx, place, "refused");
         return;
     }
+    // The season's pieces last, each into air or in place of the block it names.
+    if (pieces.length > 0) await ctx.server.sayAll(decor.decorLines(pieces));
     if (game?.decorate && marker)
         await ctx.server.sayAll(game.decorate(ctx.run, box, await syntaxOf(ctx, marker)));
 }
@@ -400,7 +474,6 @@ async function kitMarker(ctx: KindContext): Promise<stored.Marker> {
 async function bringIn(ctx: KindContext): Promise<void> {
     const run = ctx.run;
     const language = ctx.language;
-    const box = run.arena!.box;
     const game = gameOf(run.preset.kind);
     const duelling = run.preset.kind === "team-duel";
     const hillside = run.preset.kind === "king-of-the-hill";
@@ -433,7 +506,10 @@ async function bringIn(ctx: KindContext): Promise<void> {
         for (const name of waiting) {
             const at = where.get(lower(name));
             const dimension = at ? worlds.get(at.name) : undefined;
-            const gamemode = at ? modes.get(at.name) : undefined;
+            // Held near the arena before they joined: the mode they had then.
+            const gamemode = at
+                ? (outsiders.trueMode(run.heldOut ?? [], at.name) ?? modes.get(at.name))
+                : undefined;
             // Gone, or unreadable: not moved at all.
             if (!at || !dimension || !gamemode) continue;
             const turned = facing.get(at.name) ?? { yaw: 0, pitch: 0 };
@@ -476,13 +552,23 @@ async function bringIn(ctx: KindContext): Promise<void> {
                 build.themeFor(options as catalog.EventOptions<"build-battle">, run.id, ctx.home)
         };
     const overGround = hillside ? await ctx.atLeast([1, 19, 4]) : false;
+    const respawns = await respawnKeyOf(ctx);
     const linesIn = (one: stored.Entrant): string[] => {
+        // Their own effects off where they come back with them (`fair-start`).
+        const fresh = fair.clearLines(one.name, one.stash);
         if (hillside)
-            return hillService.enterLines(ctx.run, one.name, one.side, overGround, language);
+            return [
+                ...fresh,
+                ...hillService.enterLines(ctx.run, one.name, one.side, overGround, language)
+            ];
         // In, and nothing more: the kit, the side's colors and the theme are
-        // handed out at "Go!", to everybody at once (`goLines`).
+        // handed out at "Go!", to everybody at once (`goLines`). Only where a
+        // death brings them back goes with them now, where the server can say
+        // so as they respawn (`respawnLines`).
         return [
+            ...fresh,
             ...arena.enter(one.name, spotsOf(ctx.run).get(lower(one.name))!),
+            ...(respawns ? respawnLines(ctx.run, respawns, [one]) : []),
             ...(duelling ? [duel.joinTeam(one.name, one.side)] : []),
             ...(game?.enterLines?.(ctx.run, one) ?? []),
             arena.protect(one.name)
@@ -499,6 +585,10 @@ async function bringIn(ctx: KindContext): Promise<void> {
     // And once in, a last look: whatever turned up on them on the way is put
     // away with the rest; anybody it cannot be taken from is sent back out.
     await stashAll(ctx, true);
+    // Everybody in whole and fed, the same as the rest (`fair-start`): only
+    // now, once what they came in with is kept for good.
+    const even = ctx.run.entrants.flatMap((one) => fair.evenLines(one.name, one.stash));
+    if (even.length > 0) await ctx.server.sayAll(even);
     // Too few left once those kept out are: called off, and everybody brought
     // in sent back with their things.
     const needed = catalog.joinersNeeded(run.preset);
@@ -513,6 +603,80 @@ async function bringIn(ctx: KindContext): Promise<void> {
         throw new TooFew(ONE_SIDED);
     // The clock, the kit and "Go!" wait for everybody to be in.
     arrival.open(ctx.run.id, Date.now());
+}
+
+/** Whether a death in it is played on past, where the dead come back in. */
+function respawning(kind: catalog.EventKind): boolean {
+    return kind === "team-duel" || gameOf(kind)?.respawn !== undefined;
+}
+
+/**
+ * The key a run's respawn spots are kept under on the server, or null where
+ * they are not: a kind nobody comes back in, or a server with neither the
+ * Polaris plugin nor the mod (`in-server` `respawn`). There the tick alone
+ * brings the dead back, from wherever the game respawned them.
+ *
+ * Never the game's own `spawnpoint`: that overwrites the bed or anchor a
+ * player set, and nothing can give it back as it was.
+ */
+async function respawnKeyOf(ctx: KindContext): Promise<string | null> {
+    if (!respawning(ctx.run.preset.kind)) return null;
+    if (!(await inServer.capabilities(ctx.server)).has("respawn")) return null;
+    return inServer.respawnKey(ctx.run.id);
+}
+
+/** Each one's respawns sent to where a death brings them back. */
+function respawnLines(
+    run: stored.EventRun,
+    key: string,
+    entrants: readonly stored.Entrant[]
+): string[] {
+    return entrants.flatMap((one) => {
+        const spot = respawnSpot(run, one);
+        const line = spot ? inServer.respawnSet(key, one.name, spot) : null;
+        return line ? [line] : [];
+    });
+}
+
+/** How long an entrant the server found offline is left before their spot is set again. */
+const RESPAWN_RETRY_MS = 30_000;
+
+/**
+ * Every look in play: a spot set again for whoever has none on the server -
+ * they logged out and back, or the server restarted, and the plugin or mod
+ * forgot it. One question a look; nothing at all where neither is there. An
+ * entrant it refuses - offline - is tried again a while later, not every look.
+ */
+async function keepRespawns(ctx: KindContext): Promise<void> {
+    const key = await respawnKeyOf(ctx);
+    if (!key) return;
+    const held = inServer.parseRespawnList(
+        await ctx.server.say([inServer.respawnList(key)]).catch(() => "")
+    );
+    if (!held) {
+        // Answered as anything but the plugin or mod: asked again next time.
+        inServer.forgetCapabilities(ctx.server.installedAppId);
+        return;
+    }
+    const later = memoryOf(ctx.run.id).respawnLater;
+    const missing = ctx.run.entrants.filter(
+        (one) => !held.has(lower(one.name)) && (later.get(lower(one.name)) ?? 0) <= ctx.now
+    );
+    const sets = missing.map((one) => respawnLines(ctx.run, key, [one]));
+    const answers = await commands.answersOf(ctx.server, sets.flat()).catch(() => []);
+    let at = 0;
+    for (const [index, one] of missing.entries()) {
+        if (sets[index]!.length === 0) continue;
+        const answer = inServer.replyObject(answers[at++] ?? "");
+        if (answer?.ok === true) later.delete(lower(one.name));
+        else later.set(lower(one.name), ctx.now + RESPAWN_RETRY_MS);
+    }
+}
+
+/** Where an entrant who dies comes back: a duel's side, the kind's own spot. */
+function respawnSpot(run: stored.EventRun, entrant: stored.Entrant): arena.Spot | null {
+    if (run.preset.kind === "team-duel") return spotsOf(run).get(lower(entrant.name)) ?? null;
+    return gameOf(run.preset.kind)?.respawn?.(run, entrant) ?? null;
 }
 
 /** Where each entrant starts, by name in lower case: a duel's side, a build
@@ -583,11 +747,8 @@ async function arrivalTick(ctx: KindContext, lines: string[]): Promise<void> {
     await ctx.server.sayAll(lines.splice(0, lines.length));
     await arrival.countdown((out) => ctx.server.sayAll(out), everybody, language);
     const now = Date.now();
-    const seconds =
-        run.preset.minutes * 60 +
-        (run.preset.kind === "build-battle"
-            ? (run.preset.options as catalog.EventOptions<"build-battle">).voteSeconds
-            : 0);
+    // Hide and seek's by the house its players were given.
+    const seconds = catalog.playSeconds(run.preset, run.joined.length);
     const started = { readyAt: now, startsAt: now, endsAt: now + seconds * 1000 };
     // Everybody whole before anything is counted (`arena.HEAL_INSIDE`).
     await ctx.server.sayAll([arena.HEAL_INSIDE]);
@@ -625,7 +786,6 @@ function goLines(run: stored.EventRun, language: speech.Speech, offhand: boolean
     const marker = run.marker!;
     const out: string[] = [];
     if (run.preset.kind === "team-duel") {
-        const options = run.preset.options as catalog.EventOptions<"team-duel">;
         for (const one of run.entrants)
             out.push(
                 arena.moveTo(one.name, spots.get(lower(one.name))!),
@@ -637,7 +797,7 @@ function goLines(run: stored.EventRun, language: speech.Speech, offhand: boolean
                 ...arena.titleTo(
                     one.name,
                     messages.duelEnterTitle(one.side, language),
-                    messages.duelEnterSubtitle(options.downHearts, language)
+                    messages.duelEnterSubtitle(language)
                 )
             );
         return out;
@@ -787,7 +947,6 @@ async function keptOut(
 async function duelTick(ctx: KindContext, lines: string[]): Promise<void> {
     const run = ctx.run;
     const language = ctx.language;
-    const options = run.preset.options as catalog.EventOptions<"team-duel">;
     const box = run.arena!.box;
     const memory = memoryOf(run.id);
     const now = ctx.now;
@@ -809,21 +968,6 @@ async function duelTick(ctx: KindContext, lines: string[]): Promise<void> {
     const on = new Set(here.keys());
     const killsSince = hits.rose(memory.kills, kills, on);
     for (const name of hits.rose(memory.dealt, dealt, on).keys()) memory.lastHit.set(name, now);
-    // Whom the game says last hurt whoever is brought low (from 1.19.4).
-    const attackers = await hitsService.attackers(
-        ctx,
-        run.entrants
-            .filter((one) => {
-                const hearts = health.get(one.name);
-                return (
-                    hearts !== undefined &&
-                    hearts > 0 &&
-                    hearts <= options.downHearts * 2 &&
-                    (memory.shieldedUntil.get(one.name) ?? 0) <= now
-                );
-            })
-            .map((one) => one.name)
-    );
 
     const points = { ...run.points };
     const tally = { ...run.tally };
@@ -839,21 +983,13 @@ async function duelTick(ctx: KindContext, lines: string[]): Promise<void> {
         const rivals = run.entrants
             .filter((other) => other.side !== one.side)
             .map((other) => other.name);
+        // Out by dying, as anywhere else in the game: what they carry is kept
+        // through it (`keepInventory`, on for as long as the event lasts), and
+        // a death is credited by the game's kill count - whoever comes back
+        // from one is a new player, and the game forgets who hurt them.
         const dead = (died.get(one.name) ?? 0) > 0;
-        const low =
-            hearts > 0 &&
-            hearts <= options.downHearts * 2 &&
-            (memory.shieldedUntil.get(one.name) ?? 0) <= now;
-        if (dead || low) {
-            // A death is credited by the game's kill count: whoever comes back
-            // from one is a new player, and the game forgets who hurt them.
-            const by = duel.creditFor(
-                rivals,
-                killsSince,
-                memory.lastHit,
-                now,
-                dead ? undefined : attackers.get(lower(one.name))
-            );
+        if (dead) {
+            const by = duel.creditFor(rivals, killsSince, memory.lastHit, now);
             const other = String(1 - one.side);
             tally[other] = (tally[other] ?? 0) + 1;
             if (by) {
@@ -863,15 +999,17 @@ async function duelTick(ctx: KindContext, lines: string[]): Promise<void> {
             lines.push(
                 commands.say(messages.tag(language) + messages.duelDown(one.name, by, language))
             );
-            if (dead) lines.push(`scoreboard players set ${one.name} ${duel.DIED} 0`);
+            lines.push(`scoreboard players set ${one.name} ${duel.DIED} 0`);
+            memory.fallen.add(lower(one.name));
             scored = true;
         }
         const at = here.get(lower(one.name));
-        // Brought low, or back from a death at home, or out of it any other
-        // way: back to their side, healed and shielded for a moment.
-        if (hearts > 0 && (low || !at || !arena.contains(box, at))) {
+        // Back from a death - on their side already, where the server put
+        // them (`respawnLines`), or wherever the game did - or out of it any
+        // other way: back to their side, healed and shielded for a moment.
+        if (hearts > 0 && (memory.fallen.has(lower(one.name)) || !at || !arena.contains(box, at))) {
             lines.push(...duel.sendBack(one.name, spot));
-            memory.shieldedUntil.set(one.name, now + duel.SHIELD_SECONDS * 1000);
+            memory.fallen.delete(lower(one.name));
         }
         lines.push(
             arena.feed(one.name),
@@ -1185,21 +1323,31 @@ export async function owedAtEnd(
 
 /** Whether a kind sends lines between ticks (`quickLines`). */
 export function quickens(preset: catalog.EventPreset): boolean {
-    return Boolean(gameOf(preset.kind)?.quickLines);
+    return preset.kind === "build-battle" || Boolean(gameOf(preset.kind)?.quickLines);
 }
 
 /** What a kind sends between ticks once it is under way: one batch, nothing read. */
 export function quickLines(run: stored.EventRun): string[] {
+    // Before the pick-up delay is out, mostly: what the brush broke is kit again
+    // by the time a builder walks over it.
+    if (run.preset.kind === "build-battle")
+        return run.readyAt === null || !run.arena || !run.marker || run.voting
+            ? []
+            : build.reclaimLines(run.arena.box, run.marker, build.paletteFor(run.id));
     const game = gameOf(run.preset.kind);
     if (!game?.quickLines || run.readyAt === null || !run.arena) return [];
     return game.quickLines(run);
 }
 
 /** Said with the results: how the teams did, what the theme was. */
-export function resultLines(run: stored.EventRun, language: speech.Speech): string[] {
+export function resultLines(
+    run: stored.EventRun,
+    language: speech.Speech,
+    disqualified: ReadonlySet<string> = new Set()
+): string[] {
     if (run.readyAt === null) return [];
     const game = gameOf(run.preset.kind);
-    if (game) return game.resultLines(run, language);
+    if (game) return game.resultLines(run, language, disqualified);
     if (run.preset.kind === "team-duel") {
         return [
             commands.say(messages.duelResult(run.tally["0"] ?? 0, run.tally["1"] ?? 0, language))
@@ -1208,6 +1356,21 @@ export function resultLines(run: stored.EventRun, language: speech.Speech): stri
     if (!run.theme) return [];
     const options = run.preset.options as catalog.EventOptions<"build-battle">;
     return [commands.say(messages.themeWas(build.themeFor(options, run.id, language), language))];
+}
+
+/** How many times an arena is taken down and its box still found holding
+ *  blocks before it is left for the operator, its box named on the screen. */
+export const CLEAR_CHECKS = 3;
+
+/** Whether an arena was left for the operator: no longer tried by the sweep. */
+export function leftForOperator(left: stored.ArenaLeftover): boolean {
+    return (left.checks ?? 0) >= CLEAR_CHECKS;
+}
+
+/** Whether an arena is on the operator's panel: left for them, or one they
+ *  asked to have taken down again that the sweep is still finishing. */
+export function onPanel(left: stored.ArenaLeftover): boolean {
+    return left.arena !== undefined && (leftForOperator(left) || left.remains !== undefined);
 }
 
 /** What of a run still has to be undone: the arena, and whoever it moved. */
@@ -1231,6 +1394,11 @@ export function leftoverOf(
     };
 }
 
+/** The chunks an arena held loaded let go of, for one taken off the panel. */
+export async function letGo(server: ServerContainer, left: stored.ArenaLeftover): Promise<void> {
+    await server.sayAll(releases(left));
+}
+
 function releases(left: stored.ArenaLeftover): string[] {
     const areas = new Map<string, stored.Box>();
     for (const box of [left.site, left.arena?.box]) if (box) areas.set(arena.region(box), box);
@@ -1248,7 +1416,8 @@ function releases(left: stored.ArenaLeftover): string[] {
 export async function closeArena(
     server: ServerContainer,
     left: stored.ArenaLeftover,
-    language: speech.Speech | null = null
+    language: speech.Speech | null = null,
+    live: readonly stage.Area[] = []
 ): Promise<stored.ArenaLeftover | null> {
     memories.delete(left.id);
     arrival.forget(left.id);
@@ -1258,6 +1427,10 @@ export async function closeArena(
     // Anybody else is still owed everything, should this stop half way.
     const handled = new Set<number>();
     try {
+        // Nobody's respawns go to the arena any more. The tag coming off below
+        // ends them too; this only lets the server forget them now.
+        if (respawning(left.kind) && (await inServer.capabilities(server)).has("respawn"))
+            await server.say([inServer.respawnClear(inServer.respawnKey(left.id))]).catch(() => "");
         const box = left.arena?.box ?? null;
         if (box && left.marker) await server.sayAll([arena.killMarkedDrops(box, left.marker)]);
         const closing = box ? (gameOf(left.kind)?.closeLines?.(box) ?? []) : [];
@@ -1285,6 +1458,13 @@ export async function closeArena(
         // at once - one trip, never one player after another - with their own
         // game mode only there.
         const homeward = [
+            // The ring's punch and weight back to a player's own (`hill.knockbackOff`).
+            ...(left.kind === "king-of-the-hill"
+                ? owed.flatMap(({ one }) => [
+                      ...hill.knockbackOff(one.name),
+                      ...hits.tagsOff(one.name)
+                  ])
+                : []),
             ...owed
                 .filter(({ at }) => back.has(at))
                 .flatMap(({ one }) => stage.fallProof(one.name)),
@@ -1306,7 +1486,15 @@ export async function closeArena(
         const there = going.filter(({ at }) => home.has(at));
         const settled = there.flatMap(({ one }) => {
             const thrown = box ? arena.sendThrown(box, one) : null;
-            return [arena.homeMode(one), arena.leftArena(one.name), ...(thrown ? [thrown] : [])];
+            // A spawn point an earlier version moved into the arena put back
+            // before the tag comes off: whoever is found untagged at a later
+            // go has had it. Nothing for anybody brought in since.
+            return [
+                arena.homeMode(one),
+                ...arena.spawnBack(one),
+                arena.leftArena(one.name),
+                ...(thrown ? [thrown] : [])
+            ];
         });
         if (settled.length > 0) await server.sayAll(settled);
         // Their own things back only once they are home and down: nothing is
@@ -1374,6 +1562,10 @@ export async function closeArena(
             return { ...left, entrants: remaining, gamerules: {} };
         }
         if (left.arena) {
+            if (left.arena.proved && stage.sweepHeld(left.arena.proved, live))
+                return { ...left, entrants: [], gamerules: {} };
+            // A batch still building it would put blocks back after the teardown.
+            if (left.arena.batch) await inServer.cancelBatch(server, left.arena.batch);
             await server.sayAll([
                 arena.forceloadArea(left.arena.box, true),
                 ...(left.marker ? [arena.killMarkedDrops(left.arena.box, left.marker)] : [])
@@ -1391,7 +1583,7 @@ export async function closeArena(
             // nothing is asked over it: the arena is tried again later.
             const lines = arena.teardown(left.arena);
             const pacing = pace.teardownPacer();
-            for (let start = 0; start < lines.length; ) {
+            for (let start = 0; start < lines.length;) {
                 const trip = pacing.take(lines.slice(start), pace.fillVolume);
                 start += trip.length;
                 let replies: (string | null)[] = [];
@@ -1415,6 +1607,27 @@ export async function closeArena(
             }
             // Its chunks were not in yet: kept loaded, and tried again.
             if (!whole) return { ...left, entrants: [], gamerules: {} };
+            // The box was nothing but air before it went up: down, it is again.
+            // Anything still there is taken down again on the next sweep, and
+            // after a few goes it is left for the operator, its box named. An
+            // arena that built nothing - the hill on the world's own ground -
+            // is ground, not air, and is not counted.
+            const still =
+                left.arena.blocks.length === 0
+                    ? 0
+                    : await arena.leftIn(left.arena.box, (line) => server.say([line]));
+            if (still !== 0) {
+                const checks = (left.checks ?? 0) + 1;
+                console.warn(
+                    "polaris: an arena's box still holds blocks after its teardown",
+                    left.id,
+                    still,
+                    checks
+                );
+                if (checks < CLEAR_CHECKS) return { ...left, entrants: [], gamerules: {}, checks };
+                await server.sayAll(releases(left));
+                return { ...left, entrants: [], gamerules: {}, checks, remains: still };
+            }
         }
         await server.sayAll(releases(left));
         return null;

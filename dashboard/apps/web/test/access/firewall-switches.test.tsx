@@ -24,6 +24,7 @@ const RULE = {
     emailObfuscation: true,
     frameProtection: true,
     frameAncestors: [],
+    frameRules: [],
     presets: [],
     rules: []
 };
@@ -42,12 +43,19 @@ const setWafRuleAction = vi.fn(
 );
 const getWafRuleAction = vi.fn(async () => ({ rule: held, inherited: null, tor: null }));
 
+vi.mock("../../src/app/(app)/apps/deploy/restore-actions", () => ({
+    listHistoryAction: async () => ({ points: [] }),
+    restoreHistoryAction: async () => ({})
+}));
 vi.mock("../../src/app/(app)/apps/firewall/actions", () => ({
     getWafRuleAction,
     setWafRuleAction,
     getWafRuleMatchesAction: async () => ({ matches: {} }),
     setTorBlockedAction: async () => ({}),
-    listWafPrincipalsAction: async () => ({ principals: [] })
+    findWafPeopleAction: async () => ({ results: [] }),
+    listWafPrincipalsAction: async () => ({ principals: [] }),
+    getDirectAccessAction: async () => ({ reachable: [] }),
+    closeDirectAccessAction: async () => ({ closed: 0, failed: 0 })
 }));
 
 const { WafEditor } = await import("../../src/app/(app)/apps/firewall/waf-editor");

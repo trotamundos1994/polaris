@@ -45,10 +45,13 @@ const STATUS_TONE: Readonly<Record<AnnouncerStatus, "success" | "warning" | "neu
 export function MinecraftModeration({
     installedAppId,
     canManage,
+    playersOnline = 0,
     running
 }: {
     installedAppId: string;
     canManage: boolean;
+    /** Who a restart now would disconnect. */
+    playersOnline?: number;
     running: boolean;
 }) {
     return (
@@ -57,11 +60,13 @@ export function MinecraftModeration({
                 installedAppId={installedAppId}
                 canManage={canManage}
                 running={running}
+                playersOnline={playersOnline}
             />
             <ModAnnouncementsCard
                 installedAppId={installedAppId}
                 canManage={canManage}
                 running={running}
+                playersOnline={playersOnline}
             />
         </div>
     );
@@ -70,11 +75,14 @@ export function MinecraftModeration({
 function ModAnnouncementsCard({
     installedAppId,
     canManage,
-    running
+    running,
+    playersOnline
 }: {
     installedAppId: string;
     canManage: boolean;
     running: boolean;
+    /** Who a restart now would disconnect. */
+    playersOnline: number;
 }) {
     const t = useGameText("minecraft");
     const stateKey = `mod-announcements:${installedAppId}`;
@@ -84,7 +92,7 @@ function ModAnnouncementsCard({
     );
     const [heard, setHeard] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [pending, startTransition] = useTransition();
+    const [, startTransition] = useTransition();
     const [restartWaiting, setRestartWaiting] = useState(false);
 
     useEffect(() => {
@@ -104,7 +112,7 @@ function ModAnnouncementsCard({
 
     function flip(id: string, allow: boolean): void {
         setError(null);
-        const before = state;
+        const before = state?.mods.find((one) => one.id === id);
         // Shown at once; put back if the server refused it.
         setState((current) =>
             current
@@ -121,7 +129,15 @@ function ModAnnouncementsCard({
         startTransition(async () => {
             const answer = await setAnnouncementAction({ installedAppId, id, allow });
             if (answer.error || !answer.state) {
-                setState(before);
+                // Only this row goes back: another switch may have moved meanwhile.
+                setState((current) =>
+                    current && before
+                        ? {
+                              ...current,
+                              mods: current.mods.map((one) => (one.id === id ? before : one))
+                          }
+                        : current
+                );
                 setError(answer.error ?? t("moderation.announcements.saveFailed"));
                 return;
             }
@@ -173,7 +189,9 @@ function ModAnnouncementsCard({
                                 >
                                     <div className="min-w-0">
                                         <div className="flex flex-wrap items-center gap-2">
-                                            <span className="truncate text-sm" title={mod.name}>{mod.name}</span>
+                                            <span className="truncate text-sm" title={mod.name}>
+                                                {mod.name}
+                                            </span>
                                             <Badge variant={STATUS_TONE[mod.status]}>
                                                 {t(STATUS_WORD[mod.status])}
                                             </Badge>
@@ -181,7 +199,9 @@ function ModAnnouncementsCard({
                                         <p className="text-xs text-muted-foreground">
                                             {mod.applies === "join"
                                                 ? t("moderation.announcements.appliesOnJoin")
-                                                : t("moderation.announcements.appliesOnRestart")}
+                                                : mod.applies === "reload"
+                                                  ? t("moderation.announcements.appliesOnReload")
+                                                  : t("moderation.announcements.appliesOnRestart")}
                                         </p>
                                     </div>
                                     <div className="flex shrink-0 items-center gap-2">
@@ -192,7 +212,6 @@ function ModAnnouncementsCard({
                                             checked={mod.allowed}
                                             disabled={
                                                 !canManage ||
-                                                pending ||
                                                 !heard ||
                                                 mod.status === "unreadable"
                                             }
@@ -227,6 +246,7 @@ function ModAnnouncementsCard({
                 <RestartPlanner
                     installedAppId={installedAppId}
                     running={running}
+                    playersOnline={playersOnline}
                     changed
                     reason={t("moderation.announcements.restartReason")}
                     title={t("moderation.announcements.restartTitle")}

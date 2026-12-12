@@ -66,6 +66,7 @@ interface Stored {
     author: string;
     accent: string | null;
     imageUrl: string | null;
+    details?: string | null;
 }
 
 const stored: Stored[] = [];
@@ -424,6 +425,53 @@ describe("a share-button short link", () => {
         );
     });
 
+    it("reads the cover and the account off the page when oEmbed names neither", async () => {
+        // What TikTok answers today: the player, and no caption, account or
+        // cover. The page carries all three in its rehydration script.
+        const item = {
+            desc: "A caption",
+            author: { uniqueId: "somebody", nickname: "Somebody" },
+            video: { cover: "https://p16-sign.tiktokcdn-eu.com/page-cover.image?x-expires=9" }
+        };
+        const data = {
+            __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: item } } }
+        };
+        responses.set(video, {
+            status: 200,
+            headers: { "content-type": "text/html" },
+            body: `<html><head><title>TikTok - Make Your Day</title></head><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify(data)}</script></body></html>`
+        });
+        responses.set(
+            askTikTok,
+            oembed({
+                version: "1.0",
+                type: "video",
+                html: "<iframe></iframe>",
+                provider_name: "TikTok"
+            })
+        );
+        await unfurl(share);
+        expect(stored[0]?.ok).toBe(true);
+        expect(stored[0]?.title).toBe("A caption");
+        expect(stored[0]?.author).toBe("Somebody");
+        expect(stored[0]?.siteName).toBe("TikTok");
+        expect(stored[0]?.imageUrl).toBe(
+            "https://p16-sign.tiktokcdn-eu.com/page-cover.image?x-expires=9"
+        );
+    });
+
+    it("looks again within the hour at a TikTok stored without a cover", async () => {
+        rows.existing = {
+            ok: true,
+            url: video,
+            target: null,
+            imageUrl: null,
+            fetchedAt: new Date(Date.now() - 2 * 60 * 60 * 1000)
+        };
+        await unfurl(video);
+        expect(fetched).toContain(video);
+    });
+
     it("draws a video with no caption, from who posted it", async () => {
         responses.set(video, {
             status: 200,
@@ -622,7 +670,7 @@ describe("a card's picture that expired", () => {
     });
 });
 
-describe("the colour a site says it is", () => {
+describe("the color a site says it is", () => {
     const html = (head: string) => ({
         status: 200,
         headers: { "content-type": "text/html" },
@@ -630,7 +678,7 @@ describe("the colour a site says it is", () => {
     });
 
     it("takes the one in the site's own manifest", async () => {
-        // The one that matters: YouTube's page says its theme colour is white,
+        // The one that matters: YouTube's page says its theme color is white,
         // because the page is white, and its manifest says red.
         const white = '<meta name="theme-color" content="rgba(255, 255, 255, 0.98)">';
         responses.set(
@@ -686,5 +734,63 @@ describe("finding the link in the first place", () => {
     it("says nothing when there is nothing", () => {
         expect(firstLink("no links here")).toBeNull();
         expect(firstLink("ftp://example.com")).toBeNull();
+    });
+});
+
+describe("a Steam store link", () => {
+    const API = "https://store.steampowered.com/api/appdetails?appids=1145360&cc=de&l=english";
+
+    it("asks Steam's storefront rather than the page, and keeps the price", async () => {
+        dns.set("store.steampowered.com", ["23.62.99.1"]);
+        responses.set(API, {
+            status: 200,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: JSON.stringify({
+                "1145360": {
+                    success: true,
+                    data: {
+                        name: "Hades",
+                        is_free: false,
+                        short_description: "Defy the god of the dead.",
+                        header_image:
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1145360/header.jpg",
+                        developers: ["Supergiant Games"],
+                        price_overview: {
+                            discount_percent: 75,
+                            initial_formatted: "24,50€",
+                            final_formatted: "6,12€"
+                        },
+                        platforms: { windows: true, mac: true, linux: false },
+                        release_date: { coming_soon: false, date: "17 Sep, 2020" }
+                    }
+                }
+            })
+        });
+        await unfurl("https://store.steampowered.com/app/1145360/Hades/");
+        // The page itself is never fetched: it is an age gate for half the
+        // catalog and carries no price.
+        expect(fetched).toEqual([API]);
+        const row = stored[0]!;
+        expect(row.ok).toBe(true);
+        expect(row.title).toBe("Hades");
+        expect(row.siteName).toBe("Steam");
+        expect(row.author).toBe("Supergiant Games");
+        expect(JSON.parse(row.details ?? "null")).toMatchObject({
+            kind: "steam",
+            appId: "1145360",
+            price: { final: "6,12€", initial: "24,50€", discount: 75 }
+        });
+    });
+
+    it("stores a failure when Steam does not know the game", async () => {
+        dns.set("store.steampowered.com", ["23.62.99.1"]);
+        responses.set("https://store.steampowered.com/api/appdetails?appids=1&cc=de&l=english", {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ "1": { success: false } })
+        });
+        await unfurl("https://store.steampowered.com/app/1/");
+        expect(stored[0]?.ok).toBe(false);
+        expect(stored[0]?.details ?? null).toBeNull();
     });
 });

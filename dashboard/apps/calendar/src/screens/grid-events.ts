@@ -22,8 +22,10 @@ export interface GridOptions {
     readonly now: Date;
     readonly showDeclined: boolean;
     readonly showTasks: boolean;
-    readonly dimPast: boolean;
-    /** The colour the grid is drawn on (the card, as hex), which a faded or
+    /** Draw tasks already done; drawn when omitted. */
+    readonly showDoneTasks?: boolean;
+    readonly fadePast: boolean;
+    /** The color the grid is drawn on (the card, as hex), which a faded or
      *  outlined event is mixed toward; the dark theme's when omitted. */
     readonly surface?: string;
     /** Calendars by id; a hidden one is not drawn. */
@@ -50,16 +52,16 @@ export const DARK_SURFACE = "#14161a";
 /** How the reader takes part, which decides how an event is filled. */
 export type EventResponse = "accepted" | "needs-action" | "tentative" | "declined";
 
-/** The colours one event is drawn in. */
+/** The colors one event is drawn in. */
 export interface EventPaint {
     readonly fill: string;
     readonly edge: string;
     readonly ink: string;
-    /** Second colour of a striped fill (declined, cancelled, busy), or null. */
+    /** Second color of a striped fill (declined, canceled, busy), or null. */
     readonly stripe: string | null;
 }
 
-/** How much of the event's colour a faded (past) event keeps. */
+/** How much of the event's color a faded (past) event keeps. */
 const PAST_WEIGHT = 0.55;
 /** How much of it tints an outlined (unanswered, tentative) event. */
 const TINT_WEIGHT = 0.18;
@@ -67,12 +69,12 @@ const TINT_WEIGHT = 0.18;
 const STRIPE_WEIGHT = 0.28;
 
 /**
- * The colours of one event, the way Google draws them: an event the reader
- * takes part in is filled with its colour; one not answered yet, or answered
- * "maybe", is outlined in it over a tint; a declined or cancelled one is
+ * The colors of one event, the way Google draws them: an event the reader
+ * takes part in is filled with its color; one not answered yet, or answered
+ * "maybe", is outlined in it over a tint; a declined or canceled one is
  * outlined over stripes; and a past one is the same, faded toward the page.
  * The ink is chosen against whatever it is drawn on - every fill and stripe -
- * so it reads at 4.5:1 or better whatever the colour and the theme.
+ * so it reads at 4.5:1 or better whatever the color and the theme.
  */
 export function paintFor(
     color: string,
@@ -178,7 +180,7 @@ export function gridEvents(range: RangeView | null, options: GridOptions): Event
         if (calendar?.hidden) continue;
         if (occurrence.myPartstat === "DECLINED" && !options.showDeclined) continue;
         const color = occurrence.color ?? calendar?.color ?? FALLBACK_COLOR;
-        const past = options.dimPast && new Date(occurrence.end) < options.now;
+        const past = options.fadePast && new Date(occurrence.end) < options.now;
         const response = responseOf(occurrence);
         const paint = paintFor(
             color,
@@ -226,6 +228,7 @@ export function gridEvents(range: RangeView | null, options: GridOptions): Event
     if (!options.showTasks) return events;
     for (const task of range.tasks) {
         if (!task.due) continue;
+        if (task.done && options.showDoneTasks === false) continue;
         const calendar = task.calendarId ? options.calendars.get(task.calendarId) : undefined;
         if (calendar?.hidden) continue;
         const color = calendar?.color ?? FALLBACK_COLOR;
@@ -243,12 +246,13 @@ export function gridEvents(range: RangeView | null, options: GridOptions): Event
         const day = wallOf(task.due, options.zone).slice(0, 10);
         // A task is due at a moment rather than spanning one: past once that
         // moment has gone, and faded once done whenever it was due.
+        const faded = task.done || (options.fadePast && new Date(task.due) < options.now);
         const paint = paintFor(
             color,
             {
                 response: "accepted",
                 struck: false,
-                past: task.done || (options.dimPast && new Date(task.due) < options.now)
+                past: faded
             },
             options.surface
         );
@@ -260,7 +264,11 @@ export function gridEvents(range: RangeView | null, options: GridOptions): Event
             backgroundColor: paint.fill,
             borderColor: paint.edge,
             textColor: paint.ink,
-            classNames: ["pc-task", ...(task.done ? ["pc-done"] : [])],
+            classNames: [
+                "pc-task",
+                ...(task.done ? ["pc-done"] : []),
+                ...(faded ? ["pc-past"] : [])
+            ],
             editable: false,
             extendedProps: { item: { kind: "task", task } satisfies GridItem, label, stripe: null }
         });

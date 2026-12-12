@@ -31,6 +31,7 @@ import {
 import { shuffled } from "../trivia-bank";
 import { IN_ARENA, type Box, type Spot, type Volume } from "./stage";
 import * as layout from "./parkour-layout";
+import * as decor from "./arena-decor";
 
 export type Role = "start" | "jump" | "checkpoint" | "finish";
 
@@ -106,11 +107,12 @@ export const SHIFT_STEP = layout.SHIFT_STEP;
 /**
  * How courses are laid out now. A course placed before climbs, moving
  * platforms and looks (design 1), before the layout rules (`parkour-layout`,
- * design 2), or before shapes and the rule that nothing past the next platform
- * is in reach (design 3), is laid out the way it was then, so a race running
- * across an update keeps the course it was built as.
+ * design 2), before shapes and the rule that nothing past the next platform
+ * is in reach (design 3), or before every jump had to be one a player makes
+ * (`parkour-layout.jumpProblems`, design 4), is laid out the way it was then,
+ * so a race running across an update keeps the course it was built as.
  */
-export const DESIGN = 4;
+export const DESIGN = 5;
 
 const TRAP_BLOCKS: Readonly<Record<Trap, Box["block"]>> = {
     slime: "minecraft:slime_block",
@@ -295,12 +297,12 @@ const walks = new Map<string, Platform[]>();
  * A design-4 layout, searched for once per run and options: the search can
  * take a while, and every tick and quick look asks for the course again.
  */
-function walkedOnce(options: EventOptions<"parkour">, seed: string): Platform[] {
+function walkedOnce(options: EventOptions<"parkour">, seed: string, makeable: boolean): Platform[] {
     const shape = shapeFor(options, seed);
-    const key = JSON.stringify([seed, shape, options.difficulty, options.jumps]);
+    const key = JSON.stringify([seed, shape, options.difficulty, options.jumps, makeable]);
     const kept = walks.get(key);
     if (kept) return kept;
-    const platforms = layout.walked(options, seed, shape);
+    const platforms = layout.walked(options, seed, shape, makeable);
     walks.set(key, platforms);
     if (walks.size > WALKS_KEPT) walks.delete(walks.keys().next().value!);
     return platforms;
@@ -320,7 +322,7 @@ export function course(
     const legacy = design < 2;
     const raw =
         design >= 4
-            ? walkedOnce(options, seed)
+            ? walkedOnce(options, seed, design >= 5)
             : design >= 3
               ? layout.laidOut(options, seed)
               : laidOutBefore(options, seed, legacy);
@@ -588,22 +590,42 @@ export const CHECKPOINT_SCORE = "pe_cp";
 /** The game tick a racer stepped onto the finish, for their time to the tick. */
 export const FINISH_TICK = "pe_done";
 
+/**
+ * The racers' own team, so nobody can knock another off a jump: no pushing by
+ * walking into them (`collisionRule never`) and no punching (`friendlyFire
+ * false`) - what hide-and-seek's sides do for their own. Made with the scores
+ * and gone with them; taking the team away takes everybody off it.
+ */
+export const NO_PUSH_TEAM = "pe_parkour";
+
 export const SCORES_ADDED = [
     `scoreboard objectives add ${CHECKPOINT_SCORE} dummy`,
-    `scoreboard objectives add ${FINISH_TICK} dummy`
+    `scoreboard objectives add ${FINISH_TICK} dummy`,
+    `team add ${NO_PUSH_TEAM}`,
+    `team modify ${NO_PUSH_TEAM} collisionRule never`,
+    `team modify ${NO_PUSH_TEAM} friendlyFire false`
 ];
 
 export const SCORES_REMOVED = [
     `scoreboard objectives remove ${CHECKPOINT_SCORE}`,
-    `scoreboard objectives remove ${FINISH_TICK}`
+    `scoreboard objectives remove ${FINISH_TICK}`,
+    `team remove ${NO_PUSH_TEAM}`
 ];
 
-/** A racer coming in: at their checkpoint, and not finished. */
+/** A racer coming in: at their checkpoint, not finished, and on the racers'
+ *  team - only if they are on none of the server's own, whose color and
+ *  prefix are theirs to keep. */
 export function racerScores(name: string, checkpoint: number): string[] {
     return [
         `scoreboard players set ${name} ${CHECKPOINT_SCORE} ${checkpoint}`,
-        `scoreboard players reset ${name} ${FINISH_TICK}`
+        `scoreboard players reset ${name} ${FINISH_TICK}`,
+        `execute if entity @a[name=${name},team=] run team join ${NO_PUSH_TEAM} ${name}`
     ];
+}
+
+/** Off the racers' team, for one going home while the race goes on. */
+export function leaveTeam(name: string): string {
+    return `execute if entity @a[name=${name},team=${NO_PUSH_TEAM}] run team leave ${name}`;
 }
 
 /** Every racer's checkpoint, as the game has it. */
@@ -612,6 +634,16 @@ export const READ_CHECKPOINTS = `execute as @a[tag=${IN_ARENA},scores={${CHECKPO
 export const READ_FINISH_TICKS = `execute as @a[tag=${IN_ARENA},scores={${FINISH_TICK}=1..}] run scoreboard players get @s ${FINISH_TICK}`;
 /** The game's own tick count now: `The time is 123456`. */
 export const READ_GAME_TIME = "time query gametime";
+
+/**
+ * How high over a checkpoint a racer still crosses it, in blocks above the
+ * one they stand in. A sprint over a checkpoint touches it for a tick or two,
+ * fewer than the quick look sees; missed, the next platforms past it read as a
+ * shortcut. A jump tops out a block and a quarter up, and nothing else is
+ * that close over a platform (`parkour-layout.HEAD_ROOM`). The finish is
+ * counted only stood on.
+ */
+const CROSSING_HEIGHT = 1;
 
 /** How far to each side of the course a fall is still caught. */
 const FALL_SIDE = 4;
@@ -625,8 +657,9 @@ const FALL_DEPTH = 64;
  *   checkpoint but the finish) - whoever with that checkpoint is under the
  *   lowest platform's top, with where they go;
  * - `reached`: one per checkpoint and the finish - whoever has the checkpoint
- *   right before it (the start for the first) and is standing over it. One
- *   further back has skipped part of the course, and it does not count.
+ *   right before it (the start for the first) and is standing over it, or for
+ *   a checkpoint anywhere in the air of a jump over it (`CROSSING_HEIGHT`).
+ *   One further back has skipped part of the course, and it does not count.
  * A racer standing on the lowest platforms has their feet a block over `floor`;
  * a box whose top is `floor` catches them only once they are under that.
  */
@@ -653,11 +686,22 @@ export function quickSelectors(course: Course): {
         reached: course.checkpoints.map((checkpoint, at) => {
             const one = course.platforms[checkpoint]!;
             const before = at === 0 ? 0 : course.checkpoints[at - 1]!;
+            const dy = checkpoint === finish ? 0 : CROSSING_HEIGHT;
             return {
                 checkpoint,
-                selector: `@a[tag=${IN_ARENA},scores={${CHECKPOINT_SCORE}=${before}},x=${one.x},y=${one.y + 1},z=${one.z},dx=${one.size - 1},dy=0,dz=${one.size - 1}]`,
+                selector: `@a[tag=${IN_ARENA},scores={${CHECKPOINT_SCORE}=${before}},x=${one.x},y=${one.y + 1},z=${one.z},dx=${one.size - 1},dy=${dy},dz=${one.size - 1}]`,
                 finish: checkpoint === finish
             };
         })
     };
+}
+
+/** Where the season's pieces go (`arena-decor`): on the corners of the net,
+ *  under every platform - a fall onto one is still a fall (`quickSelectors`),
+ *  and nothing on it is in reach of the course. */
+export function decorSpots(course: Course): decor.Spot[] {
+    const net = course.boxes[0]!;
+    return decor
+        .corners(net.x1, net.z1, net.x2, net.z2, net.y1 + 1)
+        .map((one): decor.Spot => ({ ...one, kind: "stand" }));
 }

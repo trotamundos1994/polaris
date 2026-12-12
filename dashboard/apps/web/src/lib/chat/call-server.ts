@@ -22,9 +22,18 @@ import { loadEnv } from "@polaris/config";
 import { isPolarisPart } from "@/lib/polaris-parts";
 import { ensureCallKey } from "@/lib/chat/call-keys";
 import { localDockerDriver } from "@/lib/docker-service";
-import { AccessToken, RoomServiceClient, type TrackSource } from "livekit-server-sdk";
+import {
+    AccessToken,
+    DataPacket_Kind,
+    RoomServiceClient,
+    type TrackSource
+} from "livekit-server-sdk";
 import { mediaPermissions, MEDIA_SOURCE, type SeatRestriction } from "./voice-moderation";
-import { getIntegrationSecret, getIntegrationState, upsertIntegration } from "@/lib/integration-service";
+import {
+    getIntegrationSecret,
+    getIntegrationState,
+    upsertIntegration
+} from "@/lib/integration-service";
 
 /** Where the pairing is kept. One per instance: a call server is infrastructure,
  *  not something a conversation chooses. */
@@ -39,7 +48,8 @@ const TOKEN_TTL = "10m";
  *  worked around: with no server there is no call, and a button that opens a
  *  microphone for a connection that cannot be made is the failure people report
  *  and nobody can act on. */
-export const NO_CALL_SERVER = "The call server is not answering, so a call would reach nobody. An administrator can check it under Chat settings.";
+export const NO_CALL_SERVER =
+    "The call server is not answering, so a call would reach nobody. An administrator can check it under Chat settings.";
 
 /** What is stored beside the secret: everything that is not the secret. */
 interface CallServerConfig {
@@ -148,7 +158,9 @@ function websocket(address: string): string {
  */
 async function shippedServer(): Promise<CallServerEndpoint | null> {
     const key = await ensureCallKey();
-    return key ? { url: CALL_PATH, apiKey: key.apiKey, apiSecret: key.apiSecret, shipped: true } : null;
+    return key
+        ? { url: CALL_PATH, apiKey: key.apiKey, apiSecret: key.apiSecret, shipped: true }
+        : null;
 }
 
 /** Where the shipped server is served from: the address the browser is handed,
@@ -232,14 +244,15 @@ export async function joinToken(
     // cannot decide what somebody is called on the way through.
     const participant = await prisma.meetingParticipant.findUnique({
         where: { id: participantId },
-        select: { name: true, serverMuted: true, serverDeafened: true }
+        select: { name: true, serverMuted: true, serverDeafened: true, audience: true }
     });
     // What a moderator has done to this seat travels in the ticket itself, so a
     // browser that reconnects, or leaves and walks back in, arrives already
     // held to it - the media server believes the token and nothing else.
     const held = mediaPermissions({
         serverMuted: participant?.serverMuted ?? false,
-        serverDeafened: participant?.serverDeafened ?? false
+        serverDeafened: participant?.serverDeafened ?? false,
+        audience: participant?.audience ?? false
     });
 
     const token = new AccessToken(endpoint.apiKey, endpoint.apiSecret, {
@@ -250,7 +263,8 @@ export async function joinToken(
     token.addGrant({
         room,
         roomJoin: true,
-        canPublish: true,
+        // False only for a stage's audience, who listen until invited to speak.
+        canPublish: held.canPublish,
         canSubscribe: held.canSubscribe,
         // Only said when something is held back: left out, every source may be
         // published, which is every ordinary seat.
@@ -277,6 +291,35 @@ export async function joinToken(
         // person who has stopped listening publishes exactly what an attentive
         // one does - and it is a courtesy rather than a claim, so it does not
         // need to be believed to be worth carrying.
+        canUpdateOwnMetadata: true
+    });
+    return token.toJwt();
+}
+
+/**
+ * A ticket for a game lobby's room: data and its own attributes only. A lobby
+ * is not a call - nothing in it publishes a microphone, a camera or a screen,
+ * so the grant says so and the media server enforces it. Who may be in the
+ * lobby at all was decided by the caller (`lobby-actions`).
+ */
+export async function lobbyToken(
+    endpoint: CallServerEndpoint,
+    room: string,
+    /** The account: one seat per account in a lobby, as in a game launcher. */
+    identity: string,
+    name: string
+): Promise<string> {
+    const token = new AccessToken(endpoint.apiKey, endpoint.apiSecret, {
+        identity,
+        name,
+        ttl: TOKEN_TTL
+    });
+    token.addGrant({
+        room,
+        roomJoin: true,
+        canPublish: false,
+        canSubscribe: true,
+        canPublishData: true,
         canUpdateOwnMetadata: true
     });
     return token.toJwt();
@@ -331,12 +374,14 @@ export async function applyToSeat(
                 return true;
             }
             const permissions = mediaPermissions(change.restriction);
-            if (permissions.canPublishSources.length > 0) {
+            if (!permissions.canPublish || permissions.canPublishSources.length > 0) {
                 // Muted first, so the room goes quiet before the permission
-                // change is even processed.
+                // change is even processed. Moved to a stage's audience, every
+                // track goes, not only the microphone.
                 const seat = await rooms.getParticipant(meetingId, participantId);
                 for (const track of seat.tracks) {
-                    if (Number(track.source) !== MEDIA_SOURCE.MICROPHONE || track.muted) continue;
+                    if (track.muted) continue;
+                    if (permissions.canPublish && Number(track.source) !== MEDIA_SOURCE.MICROPHONE) continue;
                     await rooms
                         .mutePublishedTrack(meetingId, participantId, track.sid, true)
                         .catch(() => undefined);
@@ -372,6 +417,56 @@ function notConnected(caught: unknown): boolean {
     return error?.status === 404 || error?.code === "not_found";
 }
 
+/**
+ * Say something to everybody in a room, in the media server's own voice.
+ *
+ * What a browser receives this way arrives with no participant attached, which
+ * no browser can fake: whatever one publishes, the media server stamps with who
+ * sent it. That is what lets a browser believe a message only Polaris may send -
+ * a soundboard play, which the server decided was allowed - and drop the same
+ * shape from anybody in the call.
+ *
+ * `sent` when the media server took it. `absent` when it answered but has no
+ * room by that name - nobody is connected to the call, typically somebody
+ * alone whose browser let the room go while it waits - which is not the server
+ * failing and must not be said as if it were. `failed` when none could be asked.
+ */
+export async function sendToRoom(
+    meetingId: string,
+    payload: unknown,
+    topic: string
+): Promise<"sent" | "absent" | "failed"> {
+    const endpoint = await callServer();
+    if (!endpoint) return "failed";
+    const hosts = endpoint.shipped
+        ? INTERNAL_CALL_SERVER
+        : [endpoint.url.replace(/^ws:/, "http:").replace(/^wss:/, "https:")];
+    const data = new TextEncoder().encode(JSON.stringify(payload));
+
+    let failure: unknown = null;
+    for (const host of hosts) {
+        const rooms = new RoomServiceClient(host, endpoint.apiKey, endpoint.apiSecret, {
+            requestTimeout: ADMIN_TIMEOUT_S,
+            failover: false
+        });
+        try {
+            await rooms.sendData(meetingId, data, DataPacket_Kind.RELIABLE, { topic });
+            return "sent";
+        } catch (caught) {
+            failure = caught;
+        }
+        // Answered, but refused. Whether the room exists at all is the
+        // difference between an empty call and a broken server.
+        const open = await rooms.listRooms([meetingId]).catch(() => null);
+        if (open && open.length === 0) return "absent";
+    }
+    console.error(
+        "polaris: the call server did not take a message for a room:",
+        failure instanceof Error ? failure.message : failure
+    );
+    return "failed";
+}
+
 /** The compose service the media server runs as. What a screen looks for when
  *  it wants to know whether the thing exists at all. */
 const CALL_SERVICE = "livekit";
@@ -399,7 +494,7 @@ async function shippedContainer(): Promise<CallServerContainer> {
     let driver: ReturnType<typeof localDockerDriver> | null = null;
     try {
         driver = localDockerDriver();
-        const own = (await driver.listContainers(true)).filter(isPolarisPart);
+        const own = (await driver.listContainers(true)).filter((container) => isPolarisPart(container));
         const mine = own.find((container) => container.composeService === CALL_SERVICE);
         if (!mine) return "missing";
         return mine.state === "running" ? "running" : "stopped";
@@ -500,7 +595,11 @@ export function forgetAnswer(): void {
  * starting is a fact to report rather than a reason to hold the page.
  */
 export async function answering(endpoint: CallServerEndpoint): Promise<boolean> {
-    if (lastAnswer && lastAnswer.url === endpoint.url && Date.now() - lastAnswer.at < ANSWER_TTL_MS) {
+    if (
+        lastAnswer &&
+        lastAnswer.url === endpoint.url &&
+        Date.now() - lastAnswer.at < ANSWER_TTL_MS
+    ) {
         return lastAnswer.answering;
     }
     // A path names the edge in front of this app, which this process cannot

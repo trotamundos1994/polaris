@@ -15,7 +15,17 @@ import type { GameKey } from "../../../messages";
 import { hostUi } from "@polaris/app-host/client";
 import { useEffect, useMemo, useState, useTransition, type ReactNode } from "react";
 import { WholeNumberInput } from "../../components/whole-number-input";
-import { Badge, Button, Card, CardBody, Checkbox, Skeleton, Switch, Textarea } from "@polaris/ui";
+import {
+    Badge,
+    Button,
+    Card,
+    CardBody,
+    Checkbox,
+    Skeleton,
+    Switch,
+    Textarea,
+    isDirty
+} from "@polaris/ui";
 import {
     BLOCK_REASONS,
     chatModerationSchema,
@@ -65,10 +75,13 @@ function draftOf(rules: ChatModeration): Draft {
 export function ChatModerationSection({
     installedAppId,
     canManage,
+    playersOnline = 0,
     running
 }: {
     installedAppId: string;
     canManage: boolean;
+    /** Who a restart now would disconnect. */
+    playersOnline?: number;
     running: boolean;
 }) {
     const t = useGameText("minecraft");
@@ -109,14 +122,13 @@ export function ChatModerationSection({
         });
     }, [draft]);
     const saved = state?.rules ?? null;
-    const dirty =
-        candidate?.success === true &&
-        saved !== null &&
-        JSON.stringify(candidate.data) !== JSON.stringify(saved);
+    const dirty = candidate?.success === true && saved !== null && isDirty(saved, candidate.data);
     const invalid = candidate !== null && !candidate.success;
 
     const change = (patch: Partial<ChatModeration>) => {
-        setDraft((current) => (current ? { ...current, rules: { ...current.rules, ...patch } } : current));
+        setDraft((current) =>
+            current ? { ...current, rules: { ...current.rules, ...patch } } : current
+        );
         setNote(null);
         setError(null);
     };
@@ -143,7 +155,9 @@ export function ChatModerationSection({
     function flipEnabled(enabled: boolean): void {
         if (!saved) return;
         const rules = { ...saved, enabled };
-        setDraft((current) => (current ? { ...current, rules: { ...current.rules, enabled } } : current));
+        setDraft((current) =>
+            current ? { ...current, rules: { ...current.rules, enabled } } : current
+        );
         save(rules);
     }
 
@@ -179,11 +193,13 @@ export function ChatModerationSection({
                     <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                             <p className="text-sm font-medium">{t("moderation.chat.title")}</p>
-                            <p className="text-xs text-muted-foreground">{t("moderation.chat.intro")}</p>
+                            <p className="text-xs text-muted-foreground">
+                                {t("moderation.chat.intro")}
+                            </p>
                         </div>
                         <Switch
                             checked={enabled}
-                            disabled={state === null || pending}
+                            disabled={state === null}
                             onChange={flipEnabled}
                             aria-label={t("moderation.chat.title")}
                         />
@@ -243,7 +259,7 @@ export function ChatModerationSection({
                                 hint={t("moderation.chat.advertisingHint")}
                             />
                             {rules.advertising ? (
-                                <label className="ml-7 flex flex-col gap-1">
+                                <label className="ms-7 flex flex-col gap-1">
                                     <span className="text-xs font-medium">
                                         {t("moderation.chat.allowedDomains")}
                                     </span>
@@ -252,7 +268,9 @@ export function ChatModerationSection({
                                         value={draft?.domains ?? ""}
                                         onChange={(event) => {
                                             const domains = event.target.value;
-                                            setDraft((current) => (current ? { ...current, domains } : current));
+                                            setDraft((current) =>
+                                                current ? { ...current, domains } : current
+                                            );
                                         }}
                                         placeholder="play.example.net"
                                     />
@@ -310,7 +328,9 @@ export function ChatModerationSection({
                                     value={draft?.words ?? ""}
                                     onChange={(event) => {
                                         const words = event.target.value;
-                                        setDraft((current) => (current ? { ...current, words } : current));
+                                        setDraft((current) =>
+                                            current ? { ...current, words } : current
+                                        );
                                     }}
                                 />
                                 <span className="text-xs text-muted-foreground">
@@ -358,7 +378,9 @@ export function ChatModerationSection({
                         >
                             {t("moderation.chat.save")}
                         </Button>
-                        {note ? <span className="text-xs text-muted-foreground">{note}</span> : null}
+                        {note ? (
+                            <span className="text-xs text-muted-foreground">{note}</span>
+                        ) : null}
                     </div>
                     {error ? (
                         <p role="alert" className="text-xs text-danger">
@@ -373,6 +395,7 @@ export function ChatModerationSection({
                 <RestartPlanner
                     installedAppId={installedAppId}
                     running={running}
+                    playersOnline={playersOnline}
                     changed
                     reason={t("moderation.chat.restartReason")}
                     title={t("moderation.chat.restartTitle")}
@@ -408,7 +431,7 @@ function Rule({
                     <span className="text-xs text-muted-foreground">{hint}</span>
                 </span>
             </label>
-            {checked && children ? <div className="ml-7">{children}</div> : null}
+            {checked && children ? <div className="ms-7">{children}</div> : null}
         </div>
     );
 }
@@ -459,35 +482,53 @@ function ChatLog({ state }: { state: ChatModerationState | null }) {
                     <p className="text-xs text-muted-foreground">{t("moderation.chat.logEmpty")}</p>
                 ) : (
                     <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
+                        <table className="w-full text-start text-xs">
                             <thead className="text-muted-foreground">
                                 <tr>
-                                    <th className="py-1 pr-3 font-medium">{t("moderation.chat.when")}</th>
-                                    <th className="py-1 pr-3 font-medium">{t("moderation.chat.player")}</th>
-                                    <th className="py-1 pr-3 font-medium">{t("moderation.chat.reason")}</th>
-                                    <th className="py-1 pr-3 font-medium">{t("moderation.chat.line")}</th>
-                                    <th className="py-1 font-medium">{t("moderation.chat.action")}</th>
+                                    <th className="py-1 pe-3 font-medium">
+                                        {t("moderation.chat.when")}
+                                    </th>
+                                    <th className="py-1 pe-3 font-medium">
+                                        {t("moderation.chat.player")}
+                                    </th>
+                                    <th className="py-1 pe-3 font-medium">
+                                        {t("moderation.chat.reason")}
+                                    </th>
+                                    <th className="py-1 pe-3 font-medium">
+                                        {t("moderation.chat.line")}
+                                    </th>
+                                    <th className="py-1 font-medium">
+                                        {t("moderation.chat.action")}
+                                    </th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-border/60">
                                 {state.log.map((entry) => (
                                     <tr key={entry.id} className="align-top">
-                                        <td className="whitespace-nowrap py-1.5 pr-3 text-muted-foreground">
+                                        <td className="whitespace-nowrap py-1.5 pe-3 text-muted-foreground">
                                             <RelativeTime iso={entry.at} />
                                         </td>
-                                        <td className="whitespace-nowrap py-1.5 pr-3">{entry.player}</td>
-                                        <td className="whitespace-nowrap py-1.5 pr-3">
+                                        <td className="whitespace-nowrap py-1.5 pe-3">
+                                            {entry.player}
+                                        </td>
+                                        <td className="whitespace-nowrap py-1.5 pe-3">
                                             {BLOCK_REASONS.includes(entry.reason as BlockReason)
                                                 ? t(REASON_WORD[entry.reason as BlockReason])
                                                 : entry.reason}
                                             {entry.detail ? (
-                                                <span className="block max-w-40 truncate text-muted-foreground" title={entry.detail}>
+                                                <span
+                                                    className="block max-w-40 truncate text-muted-foreground"
+                                                    title={entry.detail}
+                                                >
                                                     {entry.detail}
                                                 </span>
                                             ) : null}
                                         </td>
-                                        <td className="max-w-80 py-1.5 pr-3">
-                                            <span className="line-clamp-2 break-words" title={entry.text}>
+                                        <td className="max-w-80 py-1.5 pe-3">
+                                            <span
+                                                className="line-clamp-2 break-words"
+                                                title={entry.text}
+                                            >
                                                 {entry.command ? (
                                                     <span className="text-muted-foreground">
                                                         {t("moderation.chat.viaCommand")}{" "}
@@ -497,7 +538,13 @@ function ChatLog({ state }: { state: ChatModerationState | null }) {
                                             </span>
                                         </td>
                                         <td className="whitespace-nowrap py-1.5">
-                                            <Badge variant={entry.action === "timeout" ? "danger" : "neutral"}>
+                                            <Badge
+                                                variant={
+                                                    entry.action === "timeout"
+                                                        ? "danger"
+                                                        : "neutral"
+                                                }
+                                            >
                                                 {entry.action === "timeout"
                                                     ? t("moderation.chat.actionTimeout")
                                                     : t("moderation.chat.actionWarn")}

@@ -19,7 +19,7 @@ import { RichText } from "@/components/rich-text/rich-text";
 import { MessageList } from "@/app/(app)/chat/message-list";
 import { ChannelMembers } from "@/app/(app)/chat/members-panel";
 import { PersonCardProvider } from "@/app/(app)/chat/person-card";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 
 const GRACE = "0193aaaa-0000-7000-8000-000000000001";
@@ -56,10 +56,10 @@ vi.mock("@/app/(app)/chat/actions", () => ({
             { userId: ADA, name: "Ada", role: "member" }
         ]
     }),
-    listMembersAction: async () => ({
+    listRosterAction: async () => ({
         members: [
-            { userId: GRACE, name: "Grace Hopper", role: "owner" },
-            { userId: ADA, name: "Ada", role: "member" }
+            { userId: GRACE, name: "Grace Hopper", role: "owner", online: true },
+            { userId: ADA, name: "Ada", role: "member", online: false }
         ]
     }),
     saveMediaAction: async () => ({}),
@@ -93,7 +93,8 @@ vi.mock("@/app/(app)/chat/chat-context", () => ({
     })
 }));
 vi.mock("@/components/presence-store", () => ({
-    usePresence: () => ({ status: "online", note: "Writing a compiler" })
+    usePresence: () => ({ status: "online", note: "Writing a compiler" }),
+    useKnownPresence: () => new Map()
 }));
 vi.mock("@/app/(app)/chat/use-wide-screen", () => ({ useWideScreen: () => true }));
 
@@ -117,7 +118,8 @@ beforeEach(() => {
             headline: "Rear admiral",
             pronouns: "she/her",
             mutual: { friends: { people: [], total: 0 }, spaces: { spaces: [], total: 0 } },
-            role: "owner"
+            role: "owner",
+            badges: []
         },
         [ADA]: {
             name: "Ada",
@@ -127,7 +129,8 @@ beforeEach(() => {
             headline: "",
             pronouns: "",
             mutual: { friends: { people: [], total: 0 }, spaces: { spaces: [], total: 0 } },
-            role: null
+            role: null,
+            badges: []
         }
     };
 });
@@ -260,6 +263,40 @@ describe("the larger view", () => {
         expect(link.getAttribute("href")).toBe("/u/grace");
     });
 
+    it("says since when you are friends, and offers a message when there is nothing to show", async () => {
+        Object.assign(profiles[GRACE] as object, {
+            memberSince: "2021-03-04T10:00:00.000Z",
+            friendsSince: "2024-06-01T10:00:00.000Z",
+            friendship: "friends",
+            recent: []
+        });
+        const user = userEvent.setup();
+        conversation();
+        await user.click(screen.getByRole("button", { name: "Grace Hopper" }));
+        const card = await openCard();
+        await user.click(within(card).getByRole("button", { name: "View full profile" }));
+        expect(await screen.findByText("Friends since")).toBeDefined();
+        expect(screen.getByText("Jun 1, 2024")).toBeDefined();
+        const empty = await screen.findByText("Grace Hopper has no activity to share here");
+        expect(within(empty.parentElement!).getByRole("button", { name: "Message" })).toBeDefined();
+    });
+
+    it("keeps one size whichever tab is shown, scrolling only the list under the tabs", async () => {
+        const user = userEvent.setup();
+        conversation();
+        await user.click(screen.getByRole("button", { name: "Grace Hopper" }));
+        const card = await openCard();
+        await user.click(within(card).getByRole("button", { name: "View full profile" }));
+        const dialog = await screen.findByRole("dialog");
+        // A fixed height from the tablet width up, as Discord's profile: what a
+        // tab lists never grows or shrinks the dialog.
+        expect(dialog.className).toMatch(/(^|\s)md:h-\[/);
+        const tabs = within(dialog).getByRole("radiogroup", { name: /./ });
+        const list = tabs.nextElementSibling as HTMLElement;
+        expect(list.className).toContain("md:overflow-y-auto");
+        expect(list.className).toContain("flex-1");
+    });
+
     it("offers no page for somebody without an address", async () => {
         (profiles[GRACE] as { username: string }).username = "";
         const user = userEvent.setup();
@@ -292,6 +329,13 @@ describe("a mention", () => {
 
 describe("the roster", () => {
     it("opens the card for the person pressed", async () => {
+        // The roster draws only the rows that fit, and jsdom lays nothing out:
+        // a box with a height is what lets it draw any.
+        const measured = Element.prototype.getBoundingClientRect;
+        Element.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 240, 600);
+        onTestFinished(() => {
+            Element.prototype.getBoundingClientRect = measured;
+        });
         const user = userEvent.setup();
         render(
             <ChannelMembers

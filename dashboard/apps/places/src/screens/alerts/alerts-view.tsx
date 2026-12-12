@@ -36,7 +36,9 @@ import {
     ContextMenuContent,
     ContextMenuTrigger,
     ContextMenuSeparator,
-    ConfirmDeleteDialog
+    ConfirmDeleteDialog,
+    shortcutPressed,
+    ShortcutHint
 } from "@polaris/ui";
 import { hostUi } from "@polaris/app-host/client";
 import { usePlacesT } from "../use-places-t";
@@ -45,7 +47,16 @@ import type { PlacesKey } from "../../../messages";
 const { runAction } = hostUi.runAction;
 
 /** The kinds a rule can name, each read as `alerts.said.<kind>` in a sentence. */
-const SAID = new Set(["motion", "person", "face", "vehicle", "animal", "package", "tamper", "offline"]);
+const SAID = new Set([
+    "motion",
+    "person",
+    "face",
+    "vehicle",
+    "animal",
+    "package",
+    "tamper",
+    "offline"
+]);
 
 export function AlertsView({ canManage }: { canManage: boolean }) {
     const t = usePlacesT();
@@ -85,8 +96,7 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                 setRules(list.rules ?? []);
             },
             () => {
-                if (!cancelled)
-                    setError(t("alerts.readFailed"));
+                if (!cancelled) setError(t("alerts.readFailed"));
             }
         );
         void Promise.all([actions.listPeopleAction(), actions.listPlaceZoneNamesAction()]).then(
@@ -100,9 +110,7 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
             },
             () => {
                 if (cancelled) return;
-                setError(
-                    t("alerts.extrasFailed")
-                );
+                setError(t("alerts.extrasFailed"));
             }
         );
         return () => {
@@ -153,10 +161,14 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
         const list = rules ?? [];
         const index = list.findIndex((rule) => rule.id === focused);
         const current = list[index];
-        if ((event.key === "F2" || event.key === "Enter") && current && canManage) {
+        if (
+            (shortcutPressed(event, "general.rename") || event.key === "Enter") &&
+            current &&
+            canManage
+        ) {
             event.preventDefault();
             setEditing(current);
-        } else if (event.key === "Delete" && current && canManage) {
+        } else if (shortcutPressed(event, "general.delete") && current && canManage) {
             event.preventDefault();
             setRemoving(current);
         } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -239,7 +251,9 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                                 {rule.name}
                                             </span>
                                             {rule.channelId ? null : (
-                                                <Badge variant="neutral">{t("alerts.neverFired")}</Badge>
+                                                <Badge variant="neutral">
+                                                    {t("alerts.neverFired")}
+                                                </Badge>
                                             )}
                                         </div>
                                         <p className="truncate text-[0.6875rem] text-foreground-subtle">
@@ -250,8 +264,9 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                                 names: rule.recipients
                                                     .map(
                                                         (id) =>
-                                                            people.find((person) => person.id === id)
-                                                                ?.name ?? t("alerts.somebody")
+                                                            people.find(
+                                                                (person) => person.id === id
+                                                            )?.name ?? t("alerts.somebody")
                                                     )
                                                     .join(", "),
                                                 bell: rule.notify ? "yes" : "no"
@@ -263,13 +278,20 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                             <>
                                                 <Switch
                                                     checked={rule.enabled}
-                                                    aria-label={t(rule.enabled ? "alerts.turnOffName" : "alerts.turnOnName", { name: rule.name })}
+                                                    aria-label={t(
+                                                        rule.enabled
+                                                            ? "alerts.turnOffName"
+                                                            : "alerts.turnOnName",
+                                                        { name: rule.name }
+                                                    )}
                                                     onChange={(value) => void toggle(rule, value)}
                                                 />
                                                 <Button
                                                     variant="ghost"
                                                     size="icon"
-                                                    aria-label={t("cameras.changeName", { name: rule.name })}
+                                                    aria-label={t("cameras.changeName", {
+                                                        name: rule.name
+                                                    })}
                                                     title={t("cameras.change")}
                                                     onClick={() => setEditing(rule)}
                                                 >
@@ -278,7 +300,9 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                                 <Button
                                                     variant="ghost"
                                                     size="icon"
-                                                    aria-label={t("cameras.removeName", { name: rule.name })}
+                                                    aria-label={t("cameras.removeName", {
+                                                        name: rule.name
+                                                    })}
                                                     title={t("cameras.remove")}
                                                     onClick={() => setRemoving(rule)}
                                                 >
@@ -296,12 +320,15 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                         <ContextMenuItem onSelect={() => setEditing(rule)}>
                                             <Pencil className="size-4 shrink-0" />
                                             {t("cameras.renameAndChange")}
+                                            <ShortcutHint id="general.rename" />
                                         </ContextMenuItem>
                                         <ContextMenuItem
                                             onSelect={() => void toggle(rule, !rule.enabled)}
                                         >
                                             <Bell className="size-4 shrink-0" />
-                                            {rule.enabled ? t("alerts.turnOff") : t("alerts.turnOn")}
+                                            {rule.enabled
+                                                ? t("alerts.turnOff")
+                                                : t("alerts.turnOn")}
                                         </ContextMenuItem>
                                         <ContextMenuSeparator />
                                         <ContextMenuItem
@@ -310,6 +337,7 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                                         >
                                             <Trash2 className="size-4 shrink-0" />
                                             {t("cameras.remove")}
+                                            <ShortcutHint id="general.delete" />
                                         </ContextMenuItem>
                                     </>
                                 ) : (
@@ -349,7 +377,9 @@ export function AlertsView({ canManage }: { canManage: boolean }) {
                     title={t("alerts.removeTitle")}
                     question={t.rich("alerts.removeQuestion", {
                         name: removing.name,
-                        em: (chunks) => <span className="font-medium text-foreground">{chunks}</span>
+                        em: (chunks) => (
+                            <span className="font-medium text-foreground">{chunks}</span>
+                        )
                     })}
                     requireTyping={false}
                     description={t("alerts.removeBody")}

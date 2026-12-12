@@ -1,17 +1,23 @@
 package polaris.minecraft;
 
 import com.google.gson.JsonObject;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import java.util.function.Function;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.ResourceLocationArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.entity.item.ItemTossEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerRespawnPositionEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 /**
@@ -24,11 +30,24 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
  * - {@code polaris batch run <key> [blocksPerTick]}, {@code status},
  *   {@code cancel} ({@link EventBatch}).
  *
+ * - {@code polaris respawn set <key> <player> <dimension> <x> <y> <z> <yaw>},
+ *   {@code list <key>}, {@code clear <key>} ({@link EventRespawn}).
+ * - {@code polaris guard set <key> <x1> <y1> <z1> <x2> <y2> <z2>},
+ *   {@code clear <key>}, {@code list} ({@link EventGuard}).
+ * - {@code polaris sounds status|refresh} ({@link SoundPack}).
+ * - {@code polaris season set <halloween|winter> <seconds> [<spawns%> <golems%>]},
+ *   {@code clear}, {@code status} ({@link SeasonalDecor}, {@link SeasonalMobs}).
+ * - {@code polaris season halloween key=value ...} ({@link SeasonalHalloween}).
+ * - {@code polaris season winter key=value ...} ({@link SeasonalWinter}).
+ *
+ * - {@code polaris skin stage <player> <token> <value>}, {@code apply <player> <token> <signature>}, {@code clear <player>},
+ *   {@code get <player>} ({@link PlayerSkins}).
+ *
  * Hide and seek ({@link EventSeek}) needs no command: it follows the tags.
  */
 final class EventCommands {
     /** What `polaris caps` lists; the dashboard checks each by name. */
-    static final String[] CAPS = {"stash", "batch", "seek"};
+    static final String[] CAPS = {"stash", "batch", "seek", "respawn", "guard", "season", "season-mobs", "season-halloween", "season-winter", "skin"};
 
     private final String version;
 
@@ -42,9 +61,92 @@ final class EventCommands {
                 .requires(source -> source.hasPermission(Commands.LEVEL_OWNERS))
                 .then(Commands.literal("caps").executes(context -> answer(context, server -> caps())))
                 .then(Commands.literal("capabilities").executes(context -> answer(context, server -> caps())))
+                .then(Commands.literal("sounds")
+                        .then(Commands.literal("status").executes(context -> answer(context, server -> sounds(server, false))))
+                        .then(Commands.literal("refresh").executes(context -> answer(context, server -> sounds(server, true)))))
+                .then(Commands.literal("season")
+                        .then(Commands.literal("set").then(Commands.argument("name", StringArgumentType.word())
+                                .then(Commands.argument("seconds", IntegerArgumentType.integer(1, 86_400))
+                                        .executes(context -> answer(context, server -> SeasonalDecor.set(server,
+                                                StringArgumentType.getString(context, "name"),
+                                                IntegerArgumentType.getInteger(context, "seconds"),
+                                                SeasonalMobs.USUAL, 0)))
+                                        .then(Commands.argument("spawns", IntegerArgumentType.integer(
+                                                        SeasonalMobs.USUAL, SeasonalMobs.MAX_PERCENT))
+                                                .then(Commands.argument("golems", IntegerArgumentType.integer(
+                                                                0, SeasonalMobs.MAX_PERCENT))
+                                                        .executes(context -> answer(context, server -> SeasonalDecor.set(server,
+                                                                StringArgumentType.getString(context, "name"),
+                                                                IntegerArgumentType.getInteger(context, "seconds"),
+                                                                IntegerArgumentType.getInteger(context, "spawns"),
+                                                                IntegerArgumentType.getInteger(context, "golems")))))))))
+                        .then(Commands.literal("halloween").then(Commands.argument("settings", StringArgumentType.greedyString())
+                                .executes(context -> answer(context, server -> SeasonalHalloween.configure(server,
+                                        StringArgumentType.getString(context, "settings"))))))
+                        .then(Commands.literal("winter").then(Commands.argument("settings", StringArgumentType.greedyString())
+                                .executes(context -> answer(context, server -> SeasonalWinter.set(server,
+                                        StringArgumentType.getString(context, "settings"))))))
+                        .then(Commands.literal("clear").executes(context -> answer(context, SeasonalDecor::clear)))
+                        .then(Commands.literal("status").executes(context -> answer(context, server -> SeasonalDecor.status()))))
+                .then(Commands.literal("skin")
+                        .then(Commands.literal("stage").then(Commands.argument("player", StringArgumentType.word())
+                                .then(Commands.argument("token", StringArgumentType.word())
+                                        .then(Commands.argument("value", StringArgumentType.greedyString())
+                                                .executes(context -> answer(context, server -> PlayerSkins.stage(server,
+                                                        StringArgumentType.getString(context, "player"),
+                                                        StringArgumentType.getString(context, "token"),
+                                                        StringArgumentType.getString(context, "value"))))))))
+                        .then(Commands.literal("apply").then(Commands.argument("player", StringArgumentType.word())
+                                .then(Commands.argument("token", StringArgumentType.word())
+                                        .then(Commands.argument("signature", StringArgumentType.greedyString())
+                                                .executes(context -> answer(context, server -> PlayerSkins.apply(server,
+                                                        StringArgumentType.getString(context, "player"),
+                                                        StringArgumentType.getString(context, "token"),
+                                                        StringArgumentType.getString(context, "signature"))))))))
+                        .then(Commands.literal("clear").then(Commands.argument("player", StringArgumentType.word())
+                                .executes(context -> answer(context, server -> PlayerSkins.clear(server,
+                                        StringArgumentType.getString(context, "player"))))))
+                        .then(Commands.literal("get").then(Commands.argument("player", StringArgumentType.word())
+                                .executes(context -> answer(context, server -> PlayerSkins.get(server,
+                                        StringArgumentType.getString(context, "player")))))))
                 .then(Commands.literal("stash")
                         .then(Commands.literal("save").then(playerAndKey(EventStash::save)))
                         .then(Commands.literal("restore").then(playerAndKey(EventStash::restore))))
+                .then(Commands.literal("respawn")
+                        .then(Commands.literal("set").then(Commands.argument("key", StringArgumentType.word())
+                                .then(Commands.argument("player", StringArgumentType.word())
+                                        .then(Commands.argument("dimension", ResourceLocationArgument.id())
+                                                .then(Commands.argument("x", DoubleArgumentType.doubleArg(-3.0E7, 3.0E7))
+                                                        .then(Commands.argument("y", DoubleArgumentType.doubleArg(-2048, 2048))
+                                                                .then(Commands.argument("z", DoubleArgumentType.doubleArg(-3.0E7, 3.0E7))
+                                                                        .then(Commands.argument("yaw", FloatArgumentType.floatArg(-360, 360))
+                                                                                .executes(context -> answer(context, server -> EventRespawn.set(
+                                                                                        server, key(context),
+                                                                                        StringArgumentType.getString(context, "player"),
+                                                                                        ResourceLocationArgument.getId(context, "dimension"),
+                                                                                        DoubleArgumentType.getDouble(context, "x"),
+                                                                                        DoubleArgumentType.getDouble(context, "y"),
+                                                                                        DoubleArgumentType.getDouble(context, "z"),
+                                                                                        FloatArgumentType.getFloat(context, "yaw"))))))))))))
+                        .then(Commands.literal("list").then(Commands.argument("key", StringArgumentType.word())
+                                .executes(context -> answer(context, server -> EventRespawn.list(key(context))))))
+                        .then(Commands.literal("clear").then(Commands.argument("key", StringArgumentType.word())
+                                .executes(context -> answer(context, server -> EventRespawn.clear(key(context)))))))
+                .then(Commands.literal("guard")
+                        .then(Commands.literal("set").then(Commands.argument("key", StringArgumentType.word())
+                                .then(corner("x1").then(corner("y1").then(corner("z1")
+                                        .then(corner("x2").then(corner("y2").then(corner("z2")
+                                                .executes(context -> answer(context, server -> EventGuard.set(
+                                                        key(context),
+                                                        IntegerArgumentType.getInteger(context, "x1"),
+                                                        IntegerArgumentType.getInteger(context, "y1"),
+                                                        IntegerArgumentType.getInteger(context, "z1"),
+                                                        IntegerArgumentType.getInteger(context, "x2"),
+                                                        IntegerArgumentType.getInteger(context, "y2"),
+                                                        IntegerArgumentType.getInteger(context, "z2"))))))))))))
+                        .then(Commands.literal("clear").then(Commands.argument("key", StringArgumentType.word())
+                                .executes(context -> answer(context, server -> EventGuard.clear(key(context))))))
+                        .then(Commands.literal("list").executes(context -> answer(context, server -> EventGuard.list()))))
                 .then(Commands.literal("batch")
                         .then(Commands.literal("run").then(Commands.argument("key", StringArgumentType.word())
                                 .executes(context -> answer(context, server -> EventBatch.run(
@@ -70,6 +172,12 @@ final class EventCommands {
                 .then(Commands.argument("key", StringArgumentType.word())
                         .executes(context -> answer(context, server -> action.apply(
                                 server, StringArgumentType.getString(context, "player"), key(context)))));
+    }
+
+    /** One corner coordinate of a guarded box, within the world's border. */
+    private static com.mojang.brigadier.builder.RequiredArgumentBuilder<CommandSourceStack, Integer> corner(
+            String name) {
+        return Commands.argument(name, IntegerArgumentType.integer(-30_000_000, 30_000_000));
     }
 
     private static String key(CommandContext<CommandSourceStack> context) {
@@ -98,6 +206,19 @@ final class EventCommands {
         String line = reply.toString();
         context.getSource().sendSuccess(() -> Component.literal(line), false);
         return reply.has("ok") && reply.get("ok").getAsBoolean() ? 1 : 0;
+    }
+
+    /** {@code polaris sounds status|refresh} ({@link SoundPack}); not ok where
+     *  the server's sounds are off or it does not know where Polaris is. */
+    private static JsonObject sounds(MinecraftServer server, boolean refresh) {
+        SoundPack pack = SoundPack.instance();
+        if (pack == null) {
+            JsonObject reply = new JsonObject();
+            reply.addProperty("ok", false);
+            reply.addProperty("why", "off");
+            return reply;
+        }
+        return refresh ? pack.refreshNow(server) : pack.status(server);
     }
 
     private JsonObject caps() {
@@ -135,8 +256,29 @@ final class EventCommands {
         }
     }
 
+    /** Last, so the event's spot is the one the player respawns at. */
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onRespawnPosition(PlayerRespawnPositionEvent event) {
+        try {
+            EventRespawn.respawning(event);
+        } catch (RuntimeException failed) {
+            PolarisMod.LOG.error("A Polaris event respawn failed; the player respawns where the game chose", failed);
+        }
+    }
+
+    @SubscribeEvent
+    public void onLeave(PlayerEvent.PlayerLoggedOutEvent event) {
+        EventRespawn.left(event.getEntity().getUUID());
+    }
+
     @SubscribeEvent
     public void onPlayerSaved(PlayerEvent.SaveToFile event) {
         EventStash.playerSaved(event.getEntity().getUUID());
+    }
+
+    /** First, so a screen a stash closes never lets a stack reach the ground. */
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public void onToss(ItemTossEvent event) {
+        if (EventStash.caught(event.getPlayer().getUUID(), event.getEntity().getItem())) event.setCanceled(true);
     }
 }

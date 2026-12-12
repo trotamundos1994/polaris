@@ -6,7 +6,7 @@
  * The part worth pinning is the negotiation, because getting it wrong is
  * invisible until somebody presses the button: a container the browser cannot
  * record throws at `new MediaRecorder`, and a button offered where screens
- * cannot be shared at all - every phone - is a button that can only apologise.
+ * cannot be shared at all - every phone - is a button that can only apologize.
  *
  * The name matters for the same reason it does for a voice message: it is what
  * the other person sees in the room, and an extension that does not match the
@@ -45,6 +45,14 @@ describe("what it records into", () => {
         // to hand somebody one - converting a video in a page means shipping a
         // transcoder.
         expect(clipRecordingType()).toBe("video/mp4;codecs=avc1.42E01E,mp4a.40.2");
+    });
+
+    it("takes Opus over AAC in MP4, because Chrome on Windows says AAC and cannot encode it", () => {
+        // Both answer yes to `isTypeSupported` there; the AAC one then fails
+        // with an EncodingError having written nothing, which was a record
+        // button that did nothing at all.
+        browserRecording(["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4;codecs=avc1,opus"]);
+        expect(clipRecordingType()).toBe("video/mp4;codecs=avc1,opus");
     });
 
     it("falls back through the containers rather than assuming one", () => {

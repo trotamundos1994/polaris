@@ -8,7 +8,7 @@
  * it that way needs a second service, a queue, a share to write into and an
  * operator to set all three up - and this is a Polaris where **the person
  * running it never opens a terminal**. A recording that only works once
- * somebody has deployed a recorder is a button that is greyed out on every
+ * somebody has deployed a recorder is a button that is grayed out on every
  * installation in the world.
  *
  * So it is done here. The room is already in this browser - every face, every
@@ -38,6 +38,7 @@
  */
 
 import * as core from "@polaris/core";
+import { useTranslations } from "@/components/i18n/i18n-provider";
 import type { CallState } from "./call-state";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { recordingExtension, recordingType } from "./recording-format";
@@ -138,7 +139,7 @@ export function recordingLayout(
         return { stage: [], faces: recordingTiles(faces, { x: 0, y: 0, width, height }) };
     }
     // A quarter of the height for the faces, which at 720p is a strip of
-    // recognisable heads rather than a row of thumbnails.
+    // recognizable heads rather than a row of thumbnails.
     const strip = faces > 0 ? Math.round(height * 0.25) : 0;
     const stage = recordingTiles(screens, { x: 0, y: 0, width, height: height - strip });
     if (faces === 0) return { stage, faces: [] };
@@ -154,6 +155,15 @@ export function recordingLayout(
     };
 }
 
+/** Why a call was not recorded as asked, as a key of `chat.recording.errors`. */
+export type CallRecordingError =
+    | ""
+    | "unsupported"
+    | "noPicture"
+    | "notStarted"
+    | "notEncoded"
+    | "tooLarge";
+
 export interface CallRecording {
     /** Whether this browser is recording right now. */
     readonly running: boolean;
@@ -164,7 +174,7 @@ export interface CallRecording {
     readonly bytes: number;
     /** The finished recording, waiting to be sent or saved. */
     readonly file: File | null;
-    readonly error: string;
+    readonly error: CallRecordingError;
     /** Whether this browser can record video at all. */
     readonly supported: boolean;
     start: () => void;
@@ -207,13 +217,21 @@ export function useCallRecorder(call: CallState): CallRecording {
     const [seconds, setSeconds] = useState(0);
     const [bytes, setBytes] = useState(0);
     const [file, setFile] = useState<File | null>(null);
-    const [error, setError] = useState("");
+    const [error, setError] = useState<CallRecordingError>("");
+    const t = useTranslations("chat");
 
     /** The call as it is right now, for the timers to read. They are started
      *  once and would otherwise be composing the room as it was when record was
      *  pressed - the people in it, their cameras and their screens all change. */
     const latest = useRef(call);
     latest.current = call;
+    /** What the picture calls people and screens, in the reader's language. */
+    const words = useRef<PieceWords>({ somebody: "", yourScreen: "", theirScreen: () => "" });
+    words.current = {
+        somebody: t("callRoom.somebody"),
+        yourScreen: t("callRoom.yourScreen"),
+        theirScreen: (name) => t("callRoom.theirScreen", { name })
+    };
 
     const kit = useRef<Machinery>({
         recorder: null,
@@ -260,7 +278,7 @@ export function useCallRecorder(call: CallState): CallRecording {
     const start = useCallback(() => {
         const type = recordingType();
         if (!type) {
-            setError("This browser cannot record video.");
+            setError("unsupported");
             return;
         }
         const parts = kit.current;
@@ -279,7 +297,7 @@ export function useCallRecorder(call: CallState): CallRecording {
         canvas.height = HEIGHT;
         const brush = canvas.getContext("2d");
         if (!brush) {
-            setError("This browser cannot compose the picture.");
+            setError("noPicture");
             return;
         }
         parts.canvas = canvas;
@@ -293,16 +311,32 @@ export function useCallRecorder(call: CallState): CallRecording {
         // which is an hour of silence over a perfectly good picture.
         void audio.resume().catch(() => undefined);
 
-        const settle = () => settleSources(parts, latest.current);
+        const settle = () => settleSources(parts, latest.current, words.current);
         settle();
         parts.settling = setInterval(settle, SETTLE_MS);
-        parts.painting = setInterval(() => paint(brush, parts, latest.current), 1000 / FPS);
+        parts.painting = setInterval(
+            () => paint(brush, parts, latest.current, words.current),
+            1000 / FPS
+        );
 
         const recorded = new MediaStream(canvas.captureStream(FPS).getVideoTracks());
         for (const track of mixed.stream.getAudioTracks()) recorded.addTrack(track);
 
-        const recorder = new MediaRecorder(recorded, { mimeType: type });
+        let recorder: MediaRecorder;
+        try {
+            recorder = new MediaRecorder(recorded, { mimeType: type });
+            recorder.start(1000);
+        } catch {
+            teardown();
+            setError("notStarted");
+            return;
+        }
         parts.recorder = recorder;
+        // An encoder the browser said it had and then did not. The recorder
+        // stops itself after this, and `onstop` below lets go of everything.
+        recorder.onerror = () => {
+            setError("notEncoded");
+        };
         recorder.ondataavailable = (event) => {
             if (event.data.size === 0) return;
             parts.chunks.push(event.data);
@@ -313,7 +347,7 @@ export function useCallRecorder(call: CallState): CallRecording {
             // send, which they find out about at the end.
             if (parts.bytes > MAX_RECORDING_BYTES && recorder.state !== "inactive") {
                 parts.stopping = true;
-                setError("Stopped: the recording reached the size a message can carry.");
+                setError("tooLarge");
                 recorder.stop();
             }
         };
@@ -324,14 +358,11 @@ export function useCallRecorder(call: CallState): CallRecording {
             setRunning(false);
             latest.current.setRecording(false);
             if (blob.size === 0) return;
-            setFile(
-                new File([blob], `call-recording.${recordingExtension(type)}`, { type })
-            );
+            setFile(new File([blob], `call-recording.${recordingExtension(type)}`, { type }));
         };
 
-        // A slice a second, so the size is known while it grows rather than only
-        // at the end.
-        recorder.start(1000);
+        // Started above, a slice a second, so the size is known while it grows
+        // rather than only at the end.
         setRunning(true);
         // Said out loud before anything else: from this moment the room is being
         // written down, and everybody in it is entitled to see that on screen.
@@ -388,22 +419,32 @@ export function useCallRecorder(call: CallState): CallRecording {
 }
 
 /** Everything the recording is being made of, in the order it is drawn. */
-function piecesOf(call: CallState): {
+/** The words drawn into the recording over its pictures. */
+interface PieceWords {
+    readonly somebody: string;
+    readonly yourScreen: string;
+    readonly theirScreen: (name: string) => string;
+}
+
+function piecesOf(
+    call: CallState,
+    words: PieceWords
+): {
     stage: { key: string; stream: MediaStream; name: string }[];
     faces: { key: string; stream: MediaStream | null; name: string }[];
 } {
     const named = (personId: string): string => {
         const person = call.meeting?.participants.find((entry) => entry.id === personId);
-        return person?.name ?? "Somebody";
+        return person?.name ?? words.somebody;
     };
 
     const stage: { key: string; stream: MediaStream; name: string }[] = [];
     if (call.localScreen) {
-        stage.push({ key: "screen:self", stream: call.localScreen, name: "Your screen" });
+        stage.push({ key: "screen:self", stream: call.localScreen, name: words.yourScreen });
     }
     for (const [personId, stream] of call.screens) {
         if (call.localScreen && personId === call.participantId) continue;
-        stage.push({ key: `screen:${personId}`, stream, name: `${named(personId)} - screen` });
+        stage.push({ key: `screen:${personId}`, stream, name: words.theirScreen(named(personId)) });
     }
 
     const faces: { key: string; stream: MediaStream | null; name: string }[] = [];
@@ -429,12 +470,12 @@ function piecesOf(call: CallState): {
  * node rebuilt for a stream that had not changed would be an audible break in
  * the recording.
  */
-function settleSources(parts: Machinery, call: CallState): void {
+function settleSources(parts: Machinery, call: CallState, words: PieceWords): void {
     const audio = parts.audio;
     const mixed = parts.mixed;
     if (!audio || !mixed) return;
 
-    const { stage, faces } = piecesOf(call);
+    const { stage, faces } = piecesOf(call, words);
     const streams = new Map<string, MediaStream>();
     for (const piece of [...stage, ...faces]) {
         if (piece.stream) streams.set(piece.key, piece.stream);
@@ -491,8 +532,13 @@ function settleSources(parts: Machinery, call: CallState): void {
 }
 
 /** One frame of the recording. */
-function paint(brush: CanvasRenderingContext2D, parts: Machinery, call: CallState): void {
-    const { stage, faces } = piecesOf(call);
+function paint(
+    brush: CanvasRenderingContext2D,
+    parts: Machinery,
+    call: CallState,
+    words: PieceWords
+): void {
+    const { stage, faces } = piecesOf(call, words);
     const places = recordingLayout(stage.length, faces.length);
 
     brush.fillStyle = "#0b0b0f";

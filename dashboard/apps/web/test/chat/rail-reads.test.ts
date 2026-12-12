@@ -34,6 +34,8 @@ const row = (id: string, spaceId: string | null, kind: string, members: string[]
     membersMayEdit: false,
     membersMayInvite: false,
     membersMayMention: false,
+    membersMaySend: true,
+    advancedPrivacy: false,
     slowmode: 0,
     userLimit: 0,
     members: members.map((userId) => ({ userId, user: { name: userId } }))
@@ -47,7 +49,10 @@ vi.mock("@/lib/chat/notices", () => ({
 }));
 vi.mock("@/lib/chat/attachments", () => ({ discardChannelFiles: async () => undefined }));
 vi.mock("@/lib/avatar-service", () => ({ discardAvatars: async () => undefined }));
-vi.mock("@/lib/access/grants", () => ({ dropGrantsFor: async () => undefined }));
+vi.mock("@/lib/access/grants", () => ({
+    dropGrantsFor: async () => undefined,
+    grantedSubjects: async () => new Map()
+}));
 vi.mock("@/lib/orgs/org-service", () => ({
     readsOrgWhere: () => ({}),
     memberOrgIds: async () => []
@@ -98,8 +103,9 @@ vi.mock("@polaris/db", () => ({
                     row("dm", null, "dm", ["ada", "grace"]),
                     row("general", "s1", "text", [])
                 ];
-                const only = query.where?.id;
-                return typeof only === "string" ? rows.filter((entry) => entry.id === only) : rows;
+                const only = query.where?.id as string | { in: string[] } | undefined;
+                if (typeof only === "string") return rows.filter((entry) => entry.id === only);
+                return only ? rows.filter((entry) => only.in.includes(entry.id)) : rows;
             },
             findUnique: async ({ where }: { where: { dmKey?: string } }) =>
                 where.dmKey === "ada:grace" ? { id: "dm" } : null,
@@ -108,7 +114,7 @@ vi.mock("@polaris/db", () => ({
                 return { id: "new" };
             }
         },
-        chatMessage: { groupBy: async () => [] }
+        chatMessage: { findMany: async () => [] }
     }
 }));
 
@@ -136,6 +142,12 @@ describe("the conversation list", () => {
         expect(channelQueries[0]?.where?.id).toBe("dm");
         expect(described.map((entry) => entry.id)).toEqual(["dm"]);
         expect(described[0]?.name).toBe("grace");
+    });
+
+    it("describes a few named conversations, by the same rules", async () => {
+        const described = await chat.listChannels({ id: "ada" }, ["dm"]);
+        expect(channelQueries[0]?.where?.id).toEqual({ in: ["dm"] });
+        expect(described.map((entry) => [entry.id, entry.name])).toEqual([["dm", "grace"]]);
     });
 });
 

@@ -30,12 +30,12 @@ const sync = readFile(`${SRC}lib/mailbox/sync.ts`, "utf8");
 describe("a pass over a folder", () => {
     it("brings the bodies down with it", async () => {
         const source = await sync;
-        expect(source).toContain("await warmBodies(client, account, folder, edge);");
+        expect(source).toContain("await warmBodies(client, account, folder, edge)");
     });
 
     it("does it on the connection the sync already has open", async () => {
         const source = await sync;
-        const folder = source.slice(source.indexOf("async function syncFolder"));
+        const folder = source.slice(source.indexOf("async function syncFolder("));
         const body = folder.slice(0, folder.indexOf("lock.release()"));
         // Inside the lock: a second session to fetch what this one is already
         // looking at is the cost this exists to remove.
@@ -195,9 +195,7 @@ describe("opening one", () => {
     it("still fetches it when it is not held, and keeps it from then on", async () => {
         const messages = await readFile(`${SRC}lib/mailbox/messages.ts`, "utf8");
         const load = messages.slice(messages.indexOf("export async function loadBody"));
-        expect(load).toContain(
-            "if (message.bodyText !== null || message.bodyHtml !== null) {"
-        );
+        expect(load).toContain("if (message.bodyText !== null || message.bodyHtml !== null) {");
         expect(load).toContain("data: { bodyText: body.text, bodyHtml: body.html }");
     });
 });

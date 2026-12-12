@@ -1,8 +1,8 @@
 /**
- * How the grid fills an event: solid in its colour while the reader takes part,
+ * How the grid fills an event: solid in its color while the reader takes part,
  * outlined over a tint while unanswered or "maybe", outlined over stripes when
- * declined or cancelled, faded once past - and in every one of those, for every
- * colour a calendar can be given and on both themes, text that reads at 4.5:1.
+ * declined or canceled, faded once past - and in every one of those, for every
+ * color a calendar can be given and on both themes, text that reads at 4.5:1.
  */
 
 import { describe, expect, it } from "vitest";
@@ -23,7 +23,8 @@ import {
 import type {
     CalendarSummary,
     OccurrenceView,
-    RangeView
+    RangeView,
+    TaskItemView
 } from "@polaris-app/calendar/src/lib/wire";
 
 /** The card of each theme, from the tokens (`packages/ui/src/styles/tokens.css`). */
@@ -34,7 +35,7 @@ const SURFACES = {
     graphite: hexOfHslChannels("220 4% 11%")!
 };
 
-/** Google's event colours, which a synced event can carry, beside the palette. */
+/** Google's event colors, which a synced event can carry, beside the palette. */
 const GOOGLE_COLORS = [
     "#a4bdfc",
     "#7ae7bf",
@@ -52,7 +53,7 @@ const GOOGLE_COLORS = [
 const RESPONSES: EventResponse[] = ["accepted", "needs-action", "tentative", "declined"];
 
 describe("the ink on an event", () => {
-    it("reads at 4.5:1 on every colour, state and theme", () => {
+    it("reads at 4.5:1 on every color, state and theme", () => {
         const failures: string[] = [];
         for (const color of [...CALENDAR_COLORS, ...GOOGLE_COLORS, "#ffffff", "#000000", "#808080"])
             for (const [theme, surface] of Object.entries(SURFACES))
@@ -91,12 +92,12 @@ describe("the ink on an event", () => {
 describe("how an event is filled", () => {
     const blue = "#2563eb";
 
-    it("fills an event the reader takes part in with its own colour", () => {
+    it("fills an event the reader takes part in with its own color", () => {
         const paint = paintFor(blue, { response: "accepted", past: false, struck: false });
         expect(paint).toEqual({ fill: blue, edge: blue, ink: "#ffffff", stripe: null });
     });
 
-    it("outlines an unanswered or tentative event over a tint of its colour", () => {
+    it("outlines an unanswered or tentative event over a tint of its color", () => {
         for (const response of ["needs-action", "tentative"] as const) {
             const paint = paintFor(blue, { response, past: false, struck: false }, SURFACES.light);
             expect(paint.edge).toBe(blue);
@@ -106,7 +107,7 @@ describe("how an event is filled", () => {
         }
     });
 
-    it("stripes a declined or cancelled event over the page, outlined in its colour", () => {
+    it("stripes a declined or canceled event over the page, outlined in its color", () => {
         const declined = paintFor(blue, { response: "declined", past: false, struck: false });
         const cancelled = paintFor(blue, { response: "accepted", past: false, struck: true });
         for (const paint of [declined, cancelled]) {
@@ -133,7 +134,7 @@ describe("how an event is filled", () => {
         expect(contrast(light.fill, SURFACES.light)).toBeLessThan(contrast(blue, SURFACES.light));
     });
 
-    it("falls back to grey for a colour it cannot read", () => {
+    it("falls back to gray for a color it cannot read", () => {
         expect(
             paintFor("rebeccapurple", { response: "accepted", past: false, struck: false }).fill
         ).toBe("#7f7f7f");
@@ -176,7 +177,7 @@ describe("the grid's events", () => {
             now: new Date(now),
             showDeclined: true,
             showTasks: true,
-            dimPast: true,
+            fadePast: true,
             surface: SURFACES.light,
             calendars: new Map([["c1", calendar]]),
             t: ((key: string) => key) as never
@@ -199,6 +200,51 @@ describe("the grid's events", () => {
         const [declined] = draw([occurrence({ myPartstat: "DECLINED" })]);
         expect(declined!.classNames).toEqual(expect.arrayContaining(["pc-declined", "pc-striped"]));
         expect((declined!.extendedProps as { stripe: string | null }).stripe).not.toBeNull();
+    });
+
+    const task = (patch: Partial<TaskItemView>): TaskItemView => ({
+        source: "calendar",
+        id: "t1",
+        calendarId: "c1",
+        title: "File taxes",
+        due: "2026-10-05T09:00:00Z",
+        allDay: false,
+        done: false,
+        reference: null,
+        listName: null,
+        editable: true,
+        statusType: "open",
+        statusColor: null,
+        statusName: null,
+        ...patch
+    });
+    const drawTasks = (tasks: TaskItemView[], showDoneTasks?: boolean) =>
+        gridEvents({ occurrences: [], tasks } as unknown as RangeView, {
+            zone: "UTC",
+            locale: "en-US",
+            now: new Date("2026-10-01T00:00:00Z"),
+            showDeclined: true,
+            showTasks: true,
+            showDoneTasks,
+            fadePast: true,
+            surface: SURFACES.light,
+            calendars: new Map([["c1", calendar]]),
+            t: ((key: string) => key) as never
+        });
+
+    it("draws a done task struck through and faded, before its time too", () => {
+        const [done] = drawTasks([task({ done: true, statusType: "done" })]);
+        expect(done!.classNames).toEqual(expect.arrayContaining(["pc-task", "pc-done", "pc-past"]));
+        expect(done!.backgroundColor).toBe(mix("#d62728", SURFACES.light, 0.55));
+        const [open] = drawTasks([task({})]);
+        expect(open!.classNames).not.toContain("pc-done");
+        expect(open!.classNames).not.toContain("pc-past");
+    });
+
+    it("leaves done tasks out when completed tasks are switched off", () => {
+        const tasks = [task({}), task({ id: "t2", done: true, statusType: "done" })];
+        expect(drawTasks(tasks, false).map((event) => event.id)).toEqual(["task|calendar|t1"]);
+        expect(drawTasks(tasks)).toHaveLength(2);
     });
 
     it("fades an event once it has ended, and not before", () => {

@@ -51,6 +51,11 @@ function printedDigest(item: InventoryItem): string | null {
     return createHash("sha256").update(item.data.snbt).digest("hex").slice(0, 16);
 }
 
+/** The same item, as many: what a slot write is read back as. */
+function sameKind(left: InventoryItem | undefined, right: InventoryItem): boolean {
+    return left !== undefined && left.id === right.id && left.count === right.count;
+}
+
 /** The same stack exactly: id, count and every member of its data. */
 function whole(left: InventoryItem | undefined, right: InventoryItem): boolean {
     if (left === undefined || left.id !== right.id || left.count !== right.count) return false;
@@ -73,6 +78,16 @@ async function experienceOf(
         ])
     ).map((said) => stash.readExperienceCount(stripFormatting(said)));
     return levels === null || points === null ? null : { levels, points };
+}
+
+/** What a trash slot mod holds for them, by its item's id; null for nothing. */
+async function trashOf(server: ServerContainer, name: string): Promise<string | null> {
+    const said = await Promise.all(stash.readTrash(name).map((line) => server.say([line])));
+    for (const output of said) {
+        const id = stash.trashedIn(output);
+        if (id) return id;
+    }
+    return null;
 }
 
 /** Their health and hunger now, and the absorption over the health; null when
@@ -108,7 +123,9 @@ export type StashRefusal =
     /** The copy could not be written to the database. */
     | "unsaved"
     /** What they carry kept changing while it was being put away. */
-    | "unsettled";
+    | "unsettled"
+    /** A trash slot mod holds a stack of theirs no command can take: named. */
+    | "trash";
 
 export interface StashResult {
     /** What is kept for them now; null for nothing. */
@@ -184,6 +201,8 @@ export async function stashIn(
     ]);
     let reading = first;
     if (!reading.answered || reading.unreadable > 0) return refuse("unread");
+    const trashed = await trashOf(server, name);
+    if (trashed) return { stash: current, refused: { why: "trash", items: [trashed] } };
     let theirs = reading.items.filter((item) => !stash.isKit(item));
     const untakeable = theirs.filter((item) => !stash.takeable(item));
     if (untakeable.length > 0) return refuse("untakeable", untakeable);
@@ -384,20 +403,40 @@ async function giveBackInServer(
     save: (left: stash.Stash | null) => Promise<void>
 ): Promise<GiveBack> {
     let owed = [...kept.mod];
+    let dropped = 0;
+    // Told whenever the give-back stops, so a stack at their feet is never
+    // taken for one lost.
+    const tell = async () => {
+        if (dropped === 0) return;
+        await server
+            .sayAll([
+                `tellraw ${name} ${commands.text(
+                    messages.tag(speech.EVERY) + messages.keptAtFeet(dropped, speech.EVERY)
+                )}`
+            ])
+            .catch(() => undefined);
+    };
     for (const key of kept.mod) {
         const line = inServer.stashLine("restore", name, key);
         const reply = line ? inServer.parseStashReply(await server.say([line])) : null;
         // The mod is gone (a move off it) or did not answer: what it keeps is in
         // the world's own files, and is asked for again later.
-        if (!reply) return "later";
+        if (!reply) {
+            await tell();
+            return "later";
+        }
         if (!reply.ok) {
-            if (reply.why === "offline") return "offline";
-            if (reply.why !== "missing") return "later";
+            if (reply.why !== "missing") {
+                await tell();
+                return reply.why === "offline" ? "offline" : "later";
+            }
             console.warn("polaris: the mod had no stash under a key", server.installedAppId, name);
         }
+        dropped += reply.dropped ?? 0;
         owed = owed.filter((one) => one !== key);
         await save(owed.length > 0 ? { ...kept, mod: owed } : null);
     }
+    await tell();
     return "done";
 }
 
@@ -629,7 +668,9 @@ export async function giveBack(
                 where: { id: kept.record },
                 data: { writing: JSON.stringify(toWrite.map((each) => each.one.slot)) }
             });
-        await applyPlanNow(server, server.installedAppId, name, plan).catch(() => undefined);
+        const answered: number[] = [];
+        await applyPlanNow(server, server.installedAppId, name, plan, answered).catch(() => null);
+        const confirmed = new Set(answered);
         // Too long for one command: built in storage and handed over, each
         // into its slot only while that is still empty.
         for (const each of toWrite) {
@@ -643,6 +684,21 @@ export async function giveBack(
             await save({ ...kept, kept: kept.kept.filter((one) => !given.includes(one)) });
             return "offline";
         }
+        // Slots a stack written now turned up in, other than its own: each
+        // taken by one stack only.
+        const claimed = new Set<number>();
+        const arrived = (item: InventoryItem): boolean => {
+            const slot = after.items.find(
+                (one) =>
+                    !claimed.has(one.slot) &&
+                    whole(one, item) &&
+                    !toWrite.some((each) => each.one.slot === one.slot) &&
+                    !sameKind(at(current.items, one.slot), one)
+            )?.slot;
+            if (slot === undefined) return false;
+            claimed.add(slot);
+            return true;
+        };
         for (const each of toWrite) {
             const there = at(after.items, each.one.slot);
             // Written into a slot that was empty a moment ago: the same item, as
@@ -660,7 +716,21 @@ export async function giveBack(
                         each.one.slot
                     );
             }
-            // Taken meanwhile - picked up into, or moved: at their feet instead.
+            // Gone from its slot by the time it is read back, but the game said
+            // it went in, or it is in another slot it was not in before: moved
+            // the moment it landed - by the player, or a mod sorting their bag -
+            // thrown, or put away. Given: a second copy at their feet is a
+            // duplicate (a bow came home twice that way, in two slots).
+            else if (confirmed.has(each.one.slot) || arrived(each.item)) {
+                given.push(each.one);
+                console.warn(
+                    "polaris: a stack given back left its slot as it arrived",
+                    server.installedAppId,
+                    name,
+                    each.one.slot
+                );
+            }
+            // Never written - its slot taken before it could be: at their feet.
             else toDrop.push(each);
         }
     }

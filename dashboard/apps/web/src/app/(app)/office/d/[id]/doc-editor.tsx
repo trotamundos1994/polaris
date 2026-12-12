@@ -29,8 +29,9 @@ import { useTranslations } from "@/components/i18n/i18n-provider";
 import { Loader2 } from "lucide-react";
 import { Extension } from "@tiptap/core";
 import { OFFICE_FIELD } from "@/lib/office/content";
-import { useOfficeDocument, type OfficeSaving } from "@/app/(app)/office/use-office-document";
-import { EditorContent, useEditor } from "@tiptap/react";
+import { useOfficeDocument } from "@/app/(app)/office/use-office-document";
+import { SavingNote } from "@/app/(app)/office/saving-note";
+import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import { useMemo } from "react";
 import { documentExtensions } from "@/components/rich-text/document-schema";
 import { FormattingToolbar } from "@/components/rich-text/formatting-toolbar";
@@ -51,7 +52,7 @@ export function DocEditor({
     const tc = useTranslations("components");
     // The document and the wire under it. Shared with every other editor here:
     // none of that is about documents - see `use-office-document`.
-    const { doc, saving } = useOfficeDocument({ documentId, content, editable });
+    const { doc, saving, retry } = useOfficeDocument({ documentId, content, editable });
 
     const collaboration = useMemo(
         () =>
@@ -96,8 +97,8 @@ export function DocEditor({
                         "[&_h2]:mt-6 [&_h2]:text-xl [&_h2]:font-semibold",
                         "[&_h3]:mt-5 [&_h3]:text-base [&_h3]:font-semibold",
                         "[&_a]:text-primary [&_a]:underline",
-                        "[&_ul]:list-disc [&_ul]:pl-6 [&_ol]:list-decimal [&_ol]:pl-6 [&_li]:my-1",
-                        "[&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-4 [&_blockquote]:text-muted-foreground",
+                        "[&_ul]:list-disc [&_ul]:ps-6 [&_ol]:list-decimal [&_ol]:ps-6 [&_li]:my-1",
+                        "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:text-muted-foreground",
                         "[&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-muted [&_pre]:p-3 [&_pre]:text-[13px]",
                         "[&_u]:underline [&_s]:line-through [&_mark]:rounded-sm [&_mark]:px-0.5 [&_mark]:text-[#111]",
                         "[&_img]:max-w-full [&_img]:rounded-md",
@@ -105,7 +106,7 @@ export function DocEditor({
                         // scrolls sideways on a phone rather than squeezing.
                         "[&_.tableWrapper]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_table]:text-[14px]",
                         "[&_td]:border [&_td]:border-border [&_td]:px-2 [&_td]:py-1 [&_td]:align-top",
-                        "[&_th]:border [&_th]:border-border [&_th]:bg-muted [&_th]:px-2 [&_th]:py-1 [&_th]:text-left [&_th]:font-semibold",
+                        "[&_th]:border [&_th]:border-border [&_th]:bg-muted [&_th]:px-2 [&_th]:py-1 [&_th]:text-start [&_th]:font-semibold",
                         "[&_td>p]:m-0 [&_th>p]:m-0 [&_.selectedCell]:bg-primary/10"
                     )
                 }
@@ -131,12 +132,29 @@ export function DocEditor({
                     }}
                 />
             ) : null}
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-                {/* The page. A measure rather than the full width of the window:
-                    a line of eighty characters is what anybody can read, and a
-                    document set edge to edge on a wide screen is one nobody
-                    finishes. */}
-                <div className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-8">
+            {/* The desk, and the sheet on it. The sheet is a page of a fixed
+                width - a measure of about eighty characters, which is what
+                anybody can read - with a margin of its own and at least one
+                page of height, so where the page ends is never a question,
+                however short the document is. On a phone it takes the width
+                and keeps a narrow strip of desk either side. */}
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-canvas px-2 py-3 sm:px-6 sm:py-8">
+                <div
+                    data-office-page
+                    // The margins and the space under the last line are still
+                    // the page: pressing there writes on the nearest line, as on
+                    // paper, rather than doing nothing.
+                    onMouseDown={(event) => {
+                        if (!editor || !editable || event.target !== event.currentTarget) return;
+                        event.preventDefault();
+                        placeCaretNear(editor, event.clientX, event.clientY);
+                    }}
+                    className={cn(
+                        "mx-auto flex w-full max-w-[816px] flex-col rounded-sm border border-paper-edge bg-paper text-foreground",
+                        "min-h-[calc(100%-0.5rem)] px-5 py-8 sm:min-h-[1056px] sm:px-[72px] sm:py-16",
+                        editable && editor && "cursor-text"
+                    )}
+                >
                     {editor ? (
                         <EditorContent editor={editor} />
                     ) : (
@@ -147,26 +165,20 @@ export function DocEditor({
                     )}
                 </div>
             </div>
-            {editable ? <SavingNote state={saving} /> : null}
+            {editable ? <SavingNote state={saving} onRetry={retry} /> : null}
         </div>
     );
 }
 
-/** What the corner says about whether the work is safe. Quiet when it is: a
- *  permanent "saved" is a label nobody reads, and the one that matters is the
- *  one that says it did not. */
-function SavingNote({ state }: { state: OfficeSaving }) {
-    const t = useTranslations("office");
-    if (state === "settled") return null;
-    return (
-        <p
-            role="status"
-            className={cn(
-                "shrink-0 border-t border-border px-4 py-1.5 text-[12px]",
-                state === "failed" ? "text-danger" : "text-muted-foreground"
-            )}
-        >
-            {state === "saving" ? t("docEditor.saving") : t("docEditor.thatDidNotSaveYour")}
-        </p>
-    );
+/** Put the caret on the line nearest a point outside the text, pulled into
+ *  the text's own box so a press in the margin lands on its line and one below
+ *  the end lands on the last line. */
+function placeCaretNear(editor: Editor, x: number, y: number): void {
+    const box = editor.view.dom.getBoundingClientRect();
+    const hit = editor.view.posAtCoords({
+        left: Math.min(Math.max(x, box.left + 1), box.right - 1),
+        top: Math.min(Math.max(y, box.top + 1), box.bottom - 1)
+    });
+    if (hit) editor.chain().focus().setTextSelection(hit.pos).run();
+    else editor.commands.focus("end");
 }

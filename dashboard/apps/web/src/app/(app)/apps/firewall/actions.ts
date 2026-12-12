@@ -7,22 +7,30 @@
  */
 
 import { z } from "zod";
-import { prisma } from "@polaris/db";
+import { prisma, type Prisma } from "@polaris/db";
 import * as core from "@polaris/core";
 import * as intel from "@/lib/waf-intel-service";
 import { recordAudit } from "@/lib/audit-service";
 import { syncAppRoutes } from "@/lib/deploy-service";
+import * as directPort from "@/lib/deploy/direct-port";
+import { closeDirectPorts } from "@/lib/deploy/direct-port-close";
+import { assertScopeOwner } from "@/lib/waf-service";
+import { principalIdsOf, principalsWithinReach, setWafLogin } from "@/lib/waf-login";
+import { getPublicIp } from "@/lib/domain-service";
 import { syncDashboardRoute } from "@/lib/domain-edge";
-import { requirePermission, userHasManage } from "@/lib/session";
+import { requirePermission, requireUser, userHasManage } from "@/lib/session";
 import { accountsAtAddress, type AddressAccounts } from "@/lib/address-accounts";
 import { liftHostBlocks } from "@/lib/waf-ssh-service";
+import { lookupWafBlock, type WafBlockLookup } from "@/lib/waf-block-lookup";
 import { getWafJails, setWafJails, type WafJailSettings } from "@/lib/waf-ban-service";
 import { wafAddressActivity, wafLogWindow, wafTraffic } from "@/lib/waf-analytics-service";
 import {
     getWafInherited,
+    getWafLoginBelow,
     getWafRule,
     setWafRule,
     type WafInheritedView,
+    type WafLoginBelowView,
     type WafRuleView
 } from "@/lib/waf-service";
 import {
@@ -32,6 +40,14 @@ import {
     type WafAnomalySettings
 } from "@/lib/waf-anomaly-service";
 import { getTranslations } from "@/lib/i18n/request";
+import type { OptionsPage } from "@/lib/deploy-target-options";
+import { readFirewallScopeOptions } from "@/lib/firewall-scope-options";
+import {
+    firewallScopeOptionsRequestSchema,
+    type FirewallScopeOption
+} from "@/lib/firewall-scope-options-schema";
+import { findAccountsAsAdmin, findPeople, SHORTEST_SEARCH } from "@/lib/people-search";
+import { like } from "@/lib/rich-text/mention-service";
 import type { NamespaceKey } from "@/lib/i18n/types";
 
 type FirewallKey = NamespaceKey<"firewall">;
@@ -50,6 +66,7 @@ async function failure(caught: unknown, fallback: FirewallKey): Promise<string> 
 type WafAddressActivity = core.WafAddressActivity;
 type WafAnomaly = core.WafAnomaly;
 type WafCustomRule = core.WafCustomRule;
+type WafFrameRule = core.WafFrameRule;
 type WafJail = core.WafJail;
 type WafPrincipalGrant = core.WafPrincipalGrant;
 type WafPrincipalType = core.WafPrincipalType;
@@ -101,18 +118,21 @@ export async function getWafRuleAction(input: {
 }): Promise<{
     rule?: WafRuleView;
     inherited?: WafInheritedView;
+    /** Services under this scope already behind a login this scope does not show. */
+    loginBelow?: WafLoginBelowView;
     tor?: WafFeedView;
     error?: string;
 }> {
     const user = await requirePermission("deploy.manage");
     if (OPERATOR_SCOPES.has(input.scopeType)) await requirePermission("system.manage");
     try {
-        const [rule, inherited, tor] = await Promise.all([
+        const [rule, inherited, loginBelow, tor] = await Promise.all([
             getWafRule(user.id, input.scopeType, input.scopeId),
             getWafInherited(user.id, input.scopeType, input.scopeId),
+            getWafLoginBelow(user.id, input.scopeType, input.scopeId),
             torFeedView(await userHasManage(user, "system.manage"))
         ]);
-        return { rule, inherited, tor };
+        return { rule, inherited, loginBelow, tor };
     } catch (caught) {
         return {
             error: await failure(caught, "errors.load")
@@ -163,6 +183,7 @@ export interface WafScopeRule {
     emailObfuscation: boolean;
     frameProtection: boolean;
     frameAncestors: string[];
+    frameRules: WafFrameRule[];
     presets: string[];
     rules: WafCustomRule[];
 }
@@ -174,6 +195,8 @@ export async function setWafRuleAction(
     if (OPERATOR_SCOPES.has(input.scopeType)) await requirePermission("system.manage");
     try {
         const { scopeType, scopeId, ...rule } = input;
+        if (!(await withinReach(user, scopeType, scopeId, rule)))
+            return { error: await say("errors.outOfReach") };
         await setWafRule(user.id, scopeType, scopeId, rule);
         await recordAudit({
             actorId: user.id,
@@ -196,6 +219,34 @@ export async function setWafRuleAction(
             error: await failure(caught, "errors.save")
         };
     }
+}
+
+/**
+ * Whether every entry a save adds is one the caller could have picked.
+ *
+ * The picker only offers a non-administrator their own roles and groups and the
+ * people they could find anywhere else in Polaris, and the saved rule is what
+ * `listWafPrincipalsAction` later names. Without this check an id typed into the
+ * request would come back with that person's, role's or group's name - so a new
+ * entry has to pass the same reach the picker applies. Entries the stored rule
+ * already holds stay as they are, whoever added them.
+ */
+async function withinReach(
+    user: { id: string; isAdmin: boolean },
+    scopeType: WafScopeType,
+    scopeId: string,
+    rule: Partial<Pick<WafScopeRule, "loginAllowPrincipals" | "loginDenyPrincipals">>
+): Promise<boolean> {
+    if (user.isAdmin) return true;
+    const sent = [...(rule.loginAllowPrincipals ?? []), ...(rule.loginDenyPrincipals ?? [])].map(
+        (grant) => grant.ref
+    );
+    if (sent.length === 0) return true;
+    const stored = await getWafRule(user.id, scopeType, scopeId);
+    const kept = new Set(
+        [...stored.loginAllowPrincipals, ...stored.loginDenyPrincipals].map((grant) => grant.ref)
+    );
+    return principalsWithinReach(user, sent, kept);
 }
 
 /** What one rule matches over the recent log, keyed as the caller asked for it. */
@@ -273,55 +324,156 @@ export interface WafPrincipalOption {
     readonly sublabel?: string;
 }
 
+/** The most stored refs one read resolves - well past any rule anybody writes. */
+const MAX_NAMED = 200;
+
+/** How many people one search offers. */
+const PEOPLE_FOUND = 20;
+
+const namedRefsSchema = z.array(z.string().trim().min(1).max(80)).max(MAX_NAMED);
+
+const principalSearchSchema = z.string().trim().max(120);
+
+const scopeSchema = z.object({
+    scopeType: z.enum(core.WAF_SCOPE_TYPES),
+    scopeId: z.string().max(80)
+});
+
+
 /**
- * Who a require-login rule can be narrowed to: every user, group and role on the
- * instance.
+ * The roles and groups a require-login rule can be narrowed to, and the names of
+ * whoever the rule being edited already names.
  *
- * Its own round trip rather than part of the rule, because most scopes never require a
- * login and the ones that do usually admit everybody - so loading the directory with
- * the firewall would make every operator pay for the few who narrow it.
+ * Scoped to the caller. An instance administrator is offered every role and group;
+ * anybody else holding `deploy.manage` - a customer of a hosting company running
+ * their own services on it - is offered the roles and groups they are in, and
+ * nothing that would tell them who else the instance serves. People are never
+ * listed here: they are found by name with `findWafPeopleAction`, which is bounded
+ * and honors each person's own say over who can find them. The directory this
+ * used to return was every account's name and email address, to anybody who could
+ * deploy.
  *
- * Gated on `deploy.manage` like the rule itself and nothing stricter: naming who may
- * reach a service is part of configuring it, and the list is names and email addresses
- * of colleagues on the same instance rather than anything the caller could not already
- * see. It is a read - who exists - and never a write to any of them.
+ * `scope` is the rule on screen. The entries stored in it are resolved whoever
+ * they are, because the rule is the caller's to edit and an entry they cannot
+ * read is one they cannot remove; a person outside the caller's reach is named
+ * without their email address. They are read from the stored rule, after the
+ * same ownership check that guards reading it, and never taken from the
+ * request - ids sent by the browser would name anybody on the instance.
  */
-export async function listWafPrincipalsAction(): Promise<{
+export async function listWafPrincipalsAction(scope?: {
+    scopeType: WafScopeType;
+    scopeId: string;
+}): Promise<{
     principals?: WafPrincipalOption[];
     error?: string;
 }> {
-    await requirePermission("deploy.manage");
+    const user = await requirePermission("deploy.manage");
+    const where = scopeSchema.optional().safeParse(scope);
+    if (!where.success) return { error: await say("errors.directory") };
+    if (where.data && OPERATOR_SCOPES.has(where.data.scopeType))
+        await requirePermission("system.manage");
     try {
-        const [users, groups, roles] = await Promise.all([
-            prisma.user.findMany({
-                select: { id: true, name: true, email: true },
-                orderBy: { name: "asc" }
+        const stored = where.data
+            ? await getWafRule(user.id, where.data.scopeType, where.data.scopeId)
+            : null;
+        const refs = namedRefsSchema.safeParse(
+            stored
+                ? [...stored.loginAllowPrincipals, ...stored.loginDenyPrincipals].map(
+                      (grant) => grant.ref
+                  )
+                : []
+        );
+        if (!refs.success) return { error: await say("errors.directory") };
+        const mine = user.isAdmin ? {} : { members: { some: { userId: user.id } } };
+        const [roles, groups, namedRoles, namedGroups, namedUsers] = await Promise.all([
+            prisma.role.findMany({
+                where: user.isAdmin ? {} : { users: { some: { userId: user.id } } },
+                select: { id: true, name: true },
+                orderBy: { name: "asc" },
+                take: MAX_NAMED
             }),
-            prisma.group.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
-            prisma.role.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } })
+            prisma.group.findMany({
+                where: mine,
+                select: { id: true, name: true },
+                orderBy: { name: "asc" },
+                take: MAX_NAMED
+            }),
+            prisma.role.findMany({
+                where: { id: { in: principalIdsOf(refs.data, "role") } },
+                select: { id: true, name: true }
+            }),
+            prisma.group.findMany({
+                where: { id: { in: principalIdsOf(refs.data, "group") } },
+                select: { id: true, name: true }
+            }),
+            prisma.user.findMany({
+                where: { id: { in: principalIdsOf(refs.data, "user") } },
+                select: { id: true, name: true, email: true }
+            })
         ]);
-        return {
-            principals: [
-                // Roles and groups first: naming one is how an operator writes a rule
-                // that keeps meaning what they meant after the next person joins.
-                ...roles.map((role) => ({
-                    ref: `role:${role.id}`,
-                    type: "role" as const,
-                    label: role.name
-                })),
-                ...groups.map((group) => ({
-                    ref: `group:${group.id}`,
-                    type: "group" as const,
-                    label: group.name
-                })),
-                ...users.map((user) => ({
-                    ref: `user:${user.id}`,
-                    type: "user" as const,
-                    label: user.name,
-                    sublabel: user.email
-                }))
-            ]
-        };
+        const offered = new Map<string, WafPrincipalOption>();
+        // Roles and groups first: naming one is how an operator writes a rule that
+        // keeps meaning what they meant after the next person joins.
+        for (const role of [...roles, ...namedRoles]) {
+            offered.set(`role:${role.id}`, {
+                ref: `role:${role.id}`,
+                type: "role",
+                label: role.name
+            });
+        }
+        for (const group of [...groups, ...namedGroups]) {
+            offered.set(`group:${group.id}`, {
+                ref: `group:${group.id}`,
+                type: "group",
+                label: group.name
+            });
+        }
+        for (const person of namedUsers) {
+            offered.set(`user:${person.id}`, {
+                ref: `user:${person.id}`,
+                type: "user",
+                label: person.name,
+                sublabel: user.isAdmin || person.id === user.id ? person.email : undefined
+            });
+        }
+        return { principals: [...offered.values()] };
+    } catch (caught) {
+        return { error: await failure(caught, "errors.directory") };
+    }
+}
+
+/**
+ * People a require-login rule can name, found by what was typed.
+ *
+ * An administrator finds anybody on the instance, by name, email or username,
+ * since they can already read the whole directory. Anybody else finds whoever
+ * they could find anywhere else in Polaris - the same search the share dialogs
+ * use, which leaves out people who chose not to be found and people either side
+ * has blocked - and themselves. Either way it is a page of matches, never a list
+ * of everybody.
+ */
+export async function findWafPeopleAction(query: string): Promise<{
+    results?: { id: string; name: string }[];
+    error?: string;
+}> {
+    const user = await requirePermission("deploy.manage");
+    const parsed = principalSearchSchema.safeParse(query);
+    if (!parsed.success || parsed.data.length < SHORTEST_SEARCH) return { results: [] };
+    const term = parsed.data;
+    try {
+        if (user.isAdmin) return { results: await findAccountsAsAdmin(term, PEOPLE_FOUND) };
+        const contains = like(term);
+        const [found, self] = await Promise.all([
+            findPeople({ id: user.id }, term, { reachableOnly: false, limit: PEOPLE_FOUND }),
+            prisma.user.findFirst({
+                where: {
+                    id: user.id,
+                    OR: [{ name: contains }, { email: contains }, { username: contains }]
+                },
+                select: { id: true, name: true }
+            })
+        ]);
+        return { results: self ? [self, ...found.people] : found.people };
     } catch (caught) {
         return { error: await failure(caught, "errors.directory") };
     }
@@ -362,7 +514,8 @@ export async function getWafOverviewAction(hours = 24): Promise<{
                 source: ban.source,
                 note: ban.note,
                 until: ban.until ? ban.until.toISOString() : null,
-                offences: ban.offences
+                offences: ban.offences,
+                challenge: ban.challenge
             })),
             jails,
             trusted,
@@ -384,6 +537,8 @@ export interface WafBanView {
     readonly note: string | null;
     readonly until: string | null;
     readonly offences: number;
+    /** Answered with the browser check rather than refused. */
+    readonly challenge: boolean;
 }
 
 function countEntries(json: string | undefined): number {
@@ -520,6 +675,19 @@ export async function setWafIgnoreListAction(entries: string[]): Promise<{ error
     }
 }
 
+/**
+ * What one block page's reference was: the rule or ban that refused it, the address,
+ * the request. The answer to the visitor who quoted it, without a terminal.
+ */
+export async function lookupWafBlockAction(
+    reference: string
+): Promise<{ lookup?: WafBlockLookup; error?: string }> {
+    await requirePermission("system.manage");
+    const parsed = z.string().trim().toLowerCase().uuid().safeParse(reference);
+    if (!parsed.success) return { error: await say("lookup.invalid") };
+    return { lookup: await lookupWafBlock(parsed.data) };
+}
+
 /** Lift a ban by hand. The address can be banned again the moment it re-offends,
  *  which is what makes this safe to offer without a confirmation. */
 export async function liftWafBanAction(ip: string): Promise<{ error?: string }> {
@@ -542,6 +710,62 @@ export async function liftWafBanAction(ip: string): Promise<{ error?: string }> 
         return {};
     } catch (caught) {
         return { error: await failure(caught, "errors.lift") };
+    }
+}
+
+const addressListingSchema = z.object({
+    ip: core.cidrOrIp,
+    list: z.enum(["allow", "deny"]),
+    scopeType: z.enum(core.WAF_SCOPE_TYPES),
+    scopeId: z.string().trim().max(200)
+});
+
+/**
+ * Put one address on a scope's allow or deny list, from wherever it was being looked
+ * at - the address panel or a row in the blocked list.
+ *
+ * Read, changed, and written back through `setWafRuleAction`, so it is the same
+ * permission check, the same audit line and the same edge republish as saving the
+ * rule by hand. An address is on at most one of the two lists: allowing one that was
+ * denied takes it off the denylist, and the other way round.
+ *
+ * Allowing never turns an open scope into an allowlist-only one - a first entry there
+ * shuts out every other address, the operator's included. On an open scope it takes
+ * the address off the denylist and lifts its ban; only a scope that already admits a
+ * list of addresses gets it added to that list.
+ */
+export async function setAddressListedAction(input: {
+    ip: string;
+    list: "allow" | "deny";
+    scopeType: WafScopeType;
+    scopeId: string;
+}): Promise<{ error?: string }> {
+    const user = await requirePermission("system.manage");
+    const parsed = addressListingSchema.safeParse(input);
+    if (!parsed.success) return { error: await say("errors.address") };
+    const { ip, list, scopeType, scopeId } = parsed.data;
+    try {
+        const rule = await getWafRule(user.id, scopeType, scopeId);
+        const without = (entries: readonly string[]) => entries.filter((entry) => entry !== ip);
+        const ipAllowlist =
+            list === "allow" && rule.ipAllowlist.length > 0
+                ? [...without(rule.ipAllowlist), ip]
+                : without(rule.ipAllowlist);
+        const ipDenylist =
+            list === "deny" ? [...without(rule.ipDenylist), ip] : without(rule.ipDenylist);
+        if (ipAllowlist.length > core.WAF_LIST_MAX || ipDenylist.length > core.WAF_LIST_MAX)
+            return { error: await say("errors.addresses") };
+        const saved = await setWafRuleAction({
+            ...rule,
+            ipAllowlist,
+            ipDenylist,
+            scopeType,
+            scopeId
+        });
+        if (saved.error || list === "deny") return saved;
+        return await liftWafBanAction(ip);
+    } catch (caught) {
+        return { error: await failure(caught, "errors.save") };
     }
 }
 
@@ -624,5 +848,238 @@ export async function blockAnomalyAction(ip: string, note: string): Promise<{ er
         return {};
     } catch (caught) {
         return { error: await failure(caught, "errors.block") };
+    }
+}
+
+const scopeInputSchema = z.object({
+    scopeType: z.enum(core.WAF_SCOPE_TYPES),
+    scopeId: z.string().trim().max(64)
+});
+
+type ScopeInput = { scopeType: WafScopeType; scopeId: string };
+
+/**
+ * The services a scope covers, for the reader - with the same checks the rule
+ * itself is read and written under. The caller has checked `deploy.manage`, and
+ * `system.manage` for the two scopes nobody owns, outside its `try` (a refusal is
+ * a redirect that must not be caught); this checks ownership of the scope. Null
+ * for an input that is not a scope, and for Polaris's own scope, which guards no
+ * deployed service.
+ */
+async function scopeServicesFor(
+    userId: string,
+    input: ScopeInput
+): Promise<Prisma.ApplicationWhereInput | null> {
+    const parsed = scopeInputSchema.safeParse(input);
+    if (!parsed.success) return null;
+    const { scopeType, scopeId } = parsed.data;
+    const operator = OPERATOR_SCOPES.has(scopeType);
+    await assertScopeOwner(userId, scopeType, scopeId);
+    return directPort.servicesOfScope(scopeType, scopeId, operator ? null : userId);
+}
+
+/**
+ * The services under a scope that the edge answers for but that still answer on a
+ * host port, round the firewall, so the screen can say so instead of implying a
+ * protection that a direct address walks round.
+ */
+export async function getDirectAccessAction(
+    input: ScopeInput
+): Promise<{ reachable?: directPort.DirectAccess[]; error?: string }> {
+    const user = await requirePermission("deploy.manage");
+    if (!scopeInputSchema.safeParse(input).success) return { error: await say("errors.load") };
+    if (OPERATOR_SCOPES.has(input.scopeType)) await requirePermission("system.manage");
+    try {
+        const where = await scopeServicesFor(user.id, input);
+        if (!where) return { reachable: [] };
+        return { reachable: await directPort.directAccessIn(where, await getPublicIp()) };
+    } catch (caught) {
+        return { error: await failure(caught, "errors.load") };
+    }
+}
+
+/**
+ * Close those ports, or the one named: each service is started again without it
+ * through the change-over, and keeps serving on its domains throughout.
+ */
+export async function closeDirectAccessAction(
+    input: ScopeInput & { applicationId?: string }
+): Promise<{ closed?: number; failed?: number; failedIds?: string[]; error?: string }> {
+    const user = await requirePermission("deploy.manage");
+    const one = z.string().uuid().optional().safeParse(input.applicationId);
+    if (!scopeInputSchema.safeParse(input).success || !one.success) {
+        return { error: await say("errors.save") };
+    }
+    if (OPERATOR_SCOPES.has(input.scopeType)) await requirePermission("system.manage");
+    try {
+        const scope = await scopeServicesFor(user.id, input);
+        if (!scope) return { closed: 0, failed: 0, failedIds: [] };
+        const where = one.data ? { AND: [scope, { id: one.data }] } : scope;
+        const outcome = await closeDirectPorts(where, { mode: "operator", actorId: user.id });
+        await recordAudit({
+            actorId: user.id,
+            action: "deploy.waf.closeDirectAccess",
+            targetType: input.scopeType,
+            targetId: input.scopeId || "global",
+            metadata: {
+                closed: outcome.closed,
+                failed: outcome.failed,
+                ...(one.data ? { applicationId: one.data } : {})
+            }
+        });
+        if (outcome.failed.length > 0 && outcome.closed.length === 0) {
+            return { error: await say("direct.closeFailed") };
+        }
+        return {
+            closed: outcome.closed.length,
+            failed: outcome.failed.length,
+            failedIds: [...outcome.failed]
+        };
+    } catch (caught) {
+        return { error: await failure(caught, "errors.save") };
+    }
+}
+
+/** A page of what a scope kind can name, for the scope-target picker - read with
+ *  the visibility the page applies, behind the page's own gate. */
+export async function firewallScopeOptionsAction(
+    input: unknown
+): Promise<OptionsPage<FirewallScopeOption> | { error: string }> {
+    const user = await requirePermission("deploy.manage");
+    const t = await getTranslations("components");
+    const parsed = firewallScopeOptionsRequestSchema.safeParse(input);
+    if (!parsed.success) return { error: t("asyncSelect.failed") };
+    try {
+        return await readFirewallScopeOptions(user.id, parsed.data.kind, parsed.data);
+    } catch (error) {
+        console.error("[firewall-scope-options] read failed", error);
+        return { error: t("asyncSelect.failed") };
+    }
+}
+
+/** Why a service's login rule cannot be changed from where it is shown: the reader
+ *  does not hold `deploy.manage`, or the project is not theirs - the same two checks
+ *  every firewall rule is read and written behind. */
+export type ServiceLoginRefusal = "permission" | "owner";
+
+/** The login part of a service's own firewall rule, as its Settings tab shows it. */
+export interface ServiceLoginView {
+    readonly requireLogin: boolean;
+    /** A scope above the service (its environment, project, server, or every service)
+     *  already demands a login, which the service cannot waive. */
+    readonly requiredAbove: boolean;
+    readonly loginAllowPrincipals: WafPrincipalGrant[];
+    readonly loginDenyPrincipals: WafPrincipalGrant[];
+    /** The first few addresses the rule guards, and how many there are. */
+    readonly hostnames: string[];
+    readonly hostnameCount: number;
+}
+
+const serviceIdSchema = z.string().uuid();
+const loginPrincipalList = z.array(core.wafPrincipalGrantSchema).max(core.WAF_LIST_MAX);
+const HOSTNAMES_SHOWN = 3;
+
+/** Whether the caller may change the firewall rules of what `check` names - answered
+ *  rather than redirected, so a screen can say why its control is off. */
+async function loginRefusal(
+    check: (userId: string) => Promise<void>
+): Promise<{ user: Awaited<ReturnType<typeof requireUser>>; refusal?: ServiceLoginRefusal }> {
+    const user = await requireUser();
+    if (!(await userHasManage(user, "deploy.manage"))) return { user, refusal: "permission" };
+    try {
+        await check(user.id);
+    } catch {
+        return { user, refusal: "owner" };
+    }
+    return { user };
+}
+
+/**
+ * A service's require-login rule for its Settings tab: the same row the firewall's
+ * Service scope edits, and the addresses it guards.
+ */
+export async function getServiceLoginAction(applicationId: string): Promise<{
+    login?: ServiceLoginView;
+    refusal?: ServiceLoginRefusal;
+    error?: string;
+}> {
+    const id = serviceIdSchema.safeParse(applicationId);
+    if (!id.success) return { error: await say("errors.load") };
+    const { user, refusal } = await loginRefusal((userId) =>
+        assertScopeOwner(userId, "application", id.data)
+    );
+    if (refusal) return { refusal };
+    try {
+        const guarded = { applicationId: id.data, enabled: true, kind: { not: "release" } };
+        const [rule, inherited, domains, hostnameCount] = await Promise.all([
+            getWafRule(user.id, "application", id.data),
+            getWafInherited(user.id, "application", id.data),
+            prisma.domain.findMany({
+                where: guarded,
+                select: { hostname: true },
+                orderBy: { createdAt: "asc" },
+                take: HOSTNAMES_SHOWN
+            }),
+            prisma.domain.count({ where: guarded })
+        ]);
+        return {
+            login: {
+                requireLogin: rule.requireLogin,
+                requiredAbove: inherited.requireLogin,
+                loginAllowPrincipals: rule.loginAllowPrincipals,
+                loginDenyPrincipals: rule.loginDenyPrincipals,
+                hostnames: domains.map((domain) => domain.hostname),
+                hostnameCount
+            }
+        };
+    } catch (caught) {
+        return { error: await failure(caught, "errors.load") };
+    }
+}
+
+/** Whether a new service in this environment could be put behind a login by its
+ *  creator - asked by the new-service form before it offers the option. */
+export async function serviceLoginAccessAction(
+    environmentId: string
+): Promise<{ refusal?: ServiceLoginRefusal; error?: string }> {
+    const id = serviceIdSchema.safeParse(environmentId);
+    if (!id.success) return { error: await say("errors.load") };
+    const { refusal } = await loginRefusal((userId) =>
+        assertScopeOwner(userId, "environment", id.data)
+    );
+    return refusal ? { refusal } : {};
+}
+
+const serviceLoginSchema = z.object({
+    applicationId: serviceIdSchema,
+    requireLogin: z.boolean().optional(),
+    loginAllowPrincipals: loginPrincipalList.optional(),
+    loginDenyPrincipals: loginPrincipalList.optional()
+});
+
+/**
+ * Change the login part of a service's own firewall rule and nothing else. The
+ * write is the firewall's own (`setWafRule` on the Service scope), behind the same
+ * checks as `setWafRuleAction`: `deploy.manage`, ownership of the project, and a
+ * new entry only if the caller could have picked it.
+ */
+export async function setServiceLoginAction(input: unknown): Promise<{ error?: string }> {
+    const parsed = serviceLoginSchema.safeParse(input);
+    if (!parsed.success) return { error: await say("errors.save") };
+    const { applicationId, ...patch } = parsed.data;
+    const user = await requirePermission("deploy.manage");
+    try {
+        const refused = await setWafLogin(user, "application", applicationId, patch);
+        if (refused) return { error: await say("errors.outOfReach") };
+        await recordAudit({
+            actorId: user.id,
+            action: "deploy.waf.set",
+            targetType: "application",
+            targetId: applicationId
+        });
+        await syncAppRoutes().catch(() => undefined);
+        return {};
+    } catch (caught) {
+        return { error: await failure(caught, "errors.save") };
     }
 }

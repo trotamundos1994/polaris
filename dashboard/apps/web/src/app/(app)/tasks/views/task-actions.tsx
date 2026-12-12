@@ -14,10 +14,13 @@
  * in a table, and so adding one adds it everywhere at once.
  */
 
+import dynamic from "next/dynamic";
 import * as core from "@polaris/core";
 import { useMemo, useRef, useState } from "react";
 import { useAppUrl } from "@/components/app-url";
+import { useDisplayFormat } from "@/components/display-format";
 import { optionLabel } from "../option-label";
+import { ReminderPresetItems, useTaskReminder } from "../task-reminders";
 import { useTranslations } from "@/components/i18n/i18n-provider";
 import type { TaskRow } from "@/lib/tasks/facts";
 import type { SpaceContext } from "@/lib/tasks/facts";
@@ -26,6 +29,8 @@ import type { TaskBulkEdit, TaskEdit, TaskListRef, ViewProps } from "./shared";
 import {
     AssigneePicker,
     Avatar,
+    AvatarStack,
+    DueBadge,
     DuePicker,
     PriorityPicker,
     preloadAvatars,
@@ -35,6 +40,7 @@ import {
     tagColorFor
 } from "../pickers";
 import {
+    AlarmClock,
     Archive,
     Ban,
     Check,
@@ -45,6 +51,7 @@ import {
     FolderInput,
     Link2,
     Plus,
+    Share2,
     Tag,
     Trash2,
     UserPlus
@@ -71,6 +78,7 @@ import {
     MenuSearch,
     menuSearchMatches
 } from "@polaris/ui";
+import { writeClipboardText } from "@polaris/ui/clipboard";
 
 export interface TaskCommands {
     readonly task: TaskRow;
@@ -102,6 +110,12 @@ export interface TaskCommands {
         color: string
     ) => Promise<string | null>;
 }
+
+/** The task's share dialog, loaded the first time somebody opens it from a row:
+ *  every list view draws this menu, and the dialog is only ever wanted once. */
+const ShareDialog = dynamic(() => import("../task-share").then((module) => module.ShareDialog), {
+    ssr: false
+});
 
 /** Bind one task to what a view can do with it. Every view builds its commands
  *  the same way, so a verb added here reaches all five at once. */
@@ -136,9 +150,8 @@ function taskLink(baseUrl: string, taskId: string): string {
 }
 
 async function copy(value: string): Promise<void> {
-    if (!navigator.clipboard) return;
     try {
-        await navigator.clipboard.writeText(value);
+        await writeClipboardText(value);
     } catch {
         // Refused on an insecure origin or an unfocused document. Nothing to say.
     }
@@ -150,6 +163,9 @@ async function copy(value: string): Promise<void> {
  * only the empty affordances fade in on hover.
  */
 export function TaskControls({ commands }: { commands: TaskCommands }) {
+    const format = useDisplayFormat();
+    const t = useTranslations("tasksViews");
+    const tp = useTranslations("tasks");
     const { task, context, canEdit } = commands;
     const assigned = context.people.filter((person) =>
         task.assignees.some((entry) => entry.id === person.id)
@@ -167,12 +183,39 @@ export function TaskControls({ commands }: { commands: TaskCommands }) {
                 timed={task.timed}
                 disabled={!canEdit}
                 onChange={(dueDate) => commands.onEdit({ dueDate })}
+                trigger={
+                    task.dueDate ? (
+                        <button
+                            type="button"
+                            aria-label={tp("pickers.dueDate")}
+                            className="inline-flex min-w-0 items-center rounded-md px-1 py-0.5 transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-transparent"
+                        >
+                            <DueBadge
+                                dueDate={task.dueDate}
+                                statusType={task.statusType}
+                                timed={task.timed}
+                                format={format.date}
+                            />
+                        </button>
+                    ) : undefined
+                }
             />
             <AssigneePicker
                 people={context.people}
                 selected={assigned.map((person) => person.id)}
                 disabled={!canEdit}
                 onChange={(assigneeIds) => commands.onEdit({ assigneeIds })}
+                trigger={
+                    task.assignees.length > 0 ? (
+                        <button
+                            type="button"
+                            aria-label={t("table.assignees")}
+                            className="flex items-center rounded-full transition-opacity hover:opacity-75 disabled:cursor-default"
+                        >
+                            <AvatarStack people={task.assignees} size={16} />
+                        </button>
+                    ) : undefined
+                }
             />
             <TagPicker
                 tags={context.tags}
@@ -361,7 +404,10 @@ export function TaskMenu({
     const baseUrl = useAppUrl();
     const t = useTranslations("tasksViews");
     const tt = useTranslations("tasks");
+    const td = useTranslations("tasksDetail");
     const [drafting, setDrafting] = useState(false);
+    /** The share dialog the task's own panel opens, reached from its row too. */
+    const [sharing, setSharing] = useState(false);
     /** True while a tag typed into the submenu is being made, so a second enter
      *  in the same tick does not make it twice - the picker inside a task guards
      *  the same way and for the same reason. */
@@ -383,6 +429,7 @@ export function TaskMenu({
     // naming a single task - open it, copy its link, copy its reference - have
     // nothing to name, so they stand down.
     const many = targets.length > 1;
+    const reminder = useTaskReminder(task.id);
 
     /**
      * What the submenus are about to show, worked out once instead of on every
@@ -470,7 +517,7 @@ export function TaskMenu({
      * The same act as the picker inside a task, in the same gesture - typing the
      * name IS choosing it. The menu used to answer this with a dialog, which
      * asked somebody to confirm a name they had just finished typing and to pick
-     * a colour they had no opinion about.
+     * a color they had no opinion about.
      *
      * Only an exact name counts as already existing. Typing "back" while
      * "backend" is there means "back": picking the near miss is what leaves work
@@ -498,8 +545,20 @@ export function TaskMenu({
 
     return (
         <>
+            {reminder.dialog}
             {drafting && (
                 <CreateStatusDialog onClose={() => setDrafting(false)} onCreate={create} />
+            )}
+            {!many && sharing && (
+                <ShareDialog
+                    taskId={task.id}
+                    taskName={task.name}
+                    people={context.people}
+                    assignees={task.assignees}
+                    currentUserId={context.currentUserId}
+                    open={sharing}
+                    onOpenChange={setSharing}
+                />
             )}
             {/* The people this space can assign are fetched the moment the menu
                 opens rather than when the Assign submenu does, so their faces are
@@ -510,7 +569,9 @@ export function TaskMenu({
                 <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
                 <ContextMenuContent className="w-56">
                     {many ? (
-                        <ContextMenuLabel>{t("menu.selected", { count: targets.length })}</ContextMenuLabel>
+                        <ContextMenuLabel>
+                            {t("menu.selected", { count: targets.length })}
+                        </ContextMenuLabel>
                     ) : (
                         <>
                             <ContextMenuItem onSelect={commands.onOpen}>
@@ -525,6 +586,26 @@ export function TaskMenu({
                                 <Copy className="size-3.5" />
                                 {t("menu.copyReference", { reference: task.reference })}
                             </ContextMenuItem>
+                            <ContextMenuItem onSelect={() => setSharing(true)}>
+                                <Share2 className="size-3.5" />
+                                {td("panel.share")}
+                            </ContextMenuItem>
+                            {/* Private to this reader, as on a chat message. */}
+                            <ContextMenuSub>
+                                <ContextMenuSubTrigger>
+                                    <AlarmClock className="size-3.5" />
+                                    {td("reminders.remindMe")}
+                                </ContextMenuSubTrigger>
+                                <ContextMenuSubContent className="w-52">
+                                    <ReminderPresetItems
+                                        Item={ContextMenuItem}
+                                        Separator={ContextMenuSeparator}
+                                        busy={reminder.busy}
+                                        onPick={(when) => void reminder.remind(when)}
+                                        onCustom={reminder.choose}
+                                    />
+                                </ContextMenuSubContent>
+                            </ContextMenuSub>
                         </>
                     )}
 
@@ -767,7 +848,9 @@ export function TaskMenu({
                                             >
                                                 <Plus className="size-3.5" />
                                                 <span className="flex-1 truncate">
-                                                    {tt("pickers.createTag", { name: tagQuery.trim() })}
+                                                    {tt("pickers.createTag", {
+                                                        name: tagQuery.trim()
+                                                    })}
                                                 </span>
                                                 <span className="text-[0.625rem] text-muted-foreground">
                                                     {tt("pickers.enterKey")}
@@ -858,7 +941,9 @@ export function TaskMenu({
                                 // which is the same as it not existing.
                                 <ContextMenuItem onSelect={commands.onCopy}>
                                     <ClipboardCopy className="size-3.5" />
-                                    {many ? t("menu.copyMany", { count: targets.length }) : t("menu.copy")}
+                                    {many
+                                        ? t("menu.copyMany", { count: targets.length })
+                                        : t("menu.copy")}
                                     <MenuShortcut keys="Mod+C" />
                                 </ContextMenuItem>
                             )}
@@ -878,7 +963,9 @@ export function TaskMenu({
                             <ContextMenuSeparator />
                             <ContextMenuItem variant="danger" onSelect={commands.onDelete}>
                                 <Trash2 className="size-3.5" />
-                                {many ? t("menu.deleteMany", { count: targets.length }) : t("bulk.delete")}
+                                {many
+                                    ? t("menu.deleteMany", { count: targets.length })
+                                    : t("bulk.delete")}
                                 {/* The key that does the same thing to the same
                                     selection, said out loud - the way chat says
                                     it, and drawn by the same component. */}

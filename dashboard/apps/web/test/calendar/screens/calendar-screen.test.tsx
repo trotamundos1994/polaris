@@ -11,15 +11,19 @@
 
 import "@/components/app-host/client";
 import { MessagesWrapper } from "../../setup/i18n";
+import { registerPackageIntegrations } from "../../helpers/app-integrations";
 import { addDays } from "@polaris-app/calendar/src/screens/time";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CalendarSummary } from "@polaris-app/calendar/src/lib/wire";
 import { shortcutFor } from "@polaris-app/calendar/src/screens/shortcuts";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import {
     DEFAULT_PREFERENCES,
     type CalendarPreferences
 } from "@polaris-app/calendar/src/lib/preferences";
+
+// The calendar's keys come from its manifest, as the frame registers them for an installed app.
+registerPackageIntegrations();
 
 const CALENDAR_ID = "11111111-1111-4111-8111-111111111111";
 let preferences: CalendarPreferences = DEFAULT_PREFERENCES;
@@ -35,6 +39,9 @@ vi.mock("next/link", () => ({
         </a>
     )
 }));
+
+// The shared shortcuts sheet saves through a server action; the help only reads.
+vi.mock("@/app/(app)/shortcut-actions", () => ({ saveShortcutsAction: vi.fn() }));
 
 vi.mock("@polaris-app/calendar/src/screens/grid-view", () => ({
     default: (props: { view: string; anchor: string }) => (
@@ -74,6 +81,11 @@ const calendar: CalendarSummary = {
     resource: null,
     shareCount: 0
 };
+
+const pulledAccounts = vi.fn(async (_soon?: boolean) => ({ ok: true as const, pulled: 0 }));
+vi.mock("@polaris-app/calendar/src/actions/sources", () => ({
+    refreshOpenSourcesAction: (soon?: boolean) => pulledAccounts(soon)
+}));
 
 vi.mock("@polaris-app/calendar/src/actions/calendars", () => ({
     listCalendarsAction: async () => ({ ok: true, calendars: [calendar] }),
@@ -201,13 +213,45 @@ describe("the calendar screen", () => {
         await settle();
         expect((await screen.findByTestId("grid")).getAttribute("data-view")).toBe("day");
 
-        fireEvent.click(screen.getByRole("radio", { name: "Month" }));
+        // Google's picker: one button, every view on its key.
+        fireEvent.pointerDown(screen.getByRole("button", { name: "View" }), {
+            button: 0,
+            ctrlKey: false
+        });
+        const month = await screen.findByRole("menuitemradio", { name: /^Month/ });
+        expect(month.textContent).toContain("M");
+        fireEvent.click(month);
         await settle();
         expect(grid().getAttribute("data-view")).toBe("month");
         expect(window.location.pathname).toBe(
             `/calendar/month/${grid().getAttribute("data-anchor")}`
         );
         expect(savedPreferences).toHaveBeenCalledWith({ view: "month" });
+    });
+
+    it("asks for the linked accounts' latest when it opens, and sooner on Refresh", async () => {
+        pulledAccounts.mockClear();
+        render(<CalendarScreen path={[]} />, { wrapper: MessagesWrapper });
+        await settle();
+        expect(pulledAccounts).toHaveBeenCalledWith(false);
+        press("r");
+        await settle();
+        expect(pulledAccounts).toHaveBeenLastCalledWith(true);
+    });
+
+    it("switches what the grid shows from the view picker, and keeps the menu open", async () => {
+        render(<CalendarScreen path={[]} />, { wrapper: MessagesWrapper });
+        await settle();
+        fireEvent.pointerDown(screen.getByRole("button", { name: "View" }), {
+            button: 0,
+            ctrlKey: false
+        });
+        const done = await screen.findByRole("menuitemcheckbox", { name: "Show completed tasks" });
+        expect(done.getAttribute("aria-checked")).toBe("true");
+        fireEvent.click(done);
+        await settle();
+        expect(savedPreferences).toHaveBeenCalledWith({ showDoneTasks: false });
+        expect(screen.getByRole("menuitemcheckbox", { name: "Show weekends" })).toBeTruthy();
     });
 
     it("says so when a view holds more events than were drawn", async () => {
@@ -262,7 +306,13 @@ describe("the calendar screen", () => {
         expect(grid().getAttribute("data-view")).toBe("week");
 
         press("?");
-        expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeDefined();
+        // The shared sheet, on the calendar's own actions.
+        const sheet = await screen.findByRole(
+            "dialog",
+            { name: "Keyboard shortcuts" },
+            { timeout: 5000 }
+        );
+        expect(await within(sheet).findByText("Go to the next period")).toBeDefined();
     });
 
     it("ignores every key when shortcuts are switched off", async () => {
@@ -290,6 +340,11 @@ describe("the calendar screen", () => {
     });
 
     it("holds Today while today is on screen, and lets it bring the reader back", async () => {
+        // Late on a UTC day, when most zones east of UTC are already on the next
+        // one: the screen must use the calendar's zone, not the machine's.
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-10-14T23:30:00Z"));
+        onTestFinished(() => vi.useRealTimers());
         render(<CalendarScreen path={[]} />, { wrapper: MessagesWrapper });
         await settle();
         await screen.findByTestId("grid");
@@ -297,6 +352,7 @@ describe("the calendar screen", () => {
         expect(today.getAttribute("aria-disabled")).toBe("true");
         expect(today.getAttribute("title")).toBe("Today is already in view");
         const start = grid().getAttribute("data-anchor");
+        expect(start).toBe("2026-10-14");
 
         press("j");
         expect(today.getAttribute("aria-disabled")).toBeNull();

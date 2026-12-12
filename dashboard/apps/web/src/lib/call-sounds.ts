@@ -1,7 +1,7 @@
 /**
  * What a call sounds like.
  *
- * Every tone is synthesised in the browser rather than fetched. That is not
+ * Every tone is synthesized in the browser rather than fetched. That is not
  * cleverness for its own sake: a self-hosted Polaris must not need the network
  * to tell somebody their phone is ringing, an audio file is a request that can
  * be blocked, cached wrong or 404 after a deploy, and half a dozen of them is
@@ -35,10 +35,13 @@
  * exists for.
  */
 
+import type { Season } from "@polaris/core";
 import { soundGain } from "@/lib/notification-sound";
+import { SPEAKER_CHANGED, speakerDevice } from "@/lib/speaker-choice";
+import { soundSeason } from "@/lib/sound-season";
 
 /** One note: where it starts, where it ends, and how long it takes. */
-interface Note {
+export interface Note {
     /** Hertz. */
     readonly from: number;
     readonly to?: number;
@@ -93,6 +96,14 @@ export type CallSound =
     | "shareOff"
     | "hangUp"
     | "handUp"
+    | "mute"
+    | "unmute"
+    | "deafen"
+    | "undeafen"
+    | "pttOn"
+    | "pttOff"
+    | "viewerJoin"
+    | "viewerLeave"
     | "ring"
     | "ringBack";
 
@@ -184,6 +195,56 @@ export const SOUNDS: Record<CallSound, readonly Note[]> = {
         { from: 880.0, at: 0.055, seconds: 0.11, gain: 0.06 }
     ],
     /**
+     * You turned your microphone off, or back on.
+     *
+     * Played only to the person who pressed it, as every client does, so a
+     * press made by a shortcut with the window behind something else is still
+     * heard to have landed. A quick pair of clicks on a triangle wave: two
+     * notes like arriving and leaving, but audibly another instrument, and
+     * quieter, because it answers a press rather than announcing anything.
+     */
+    mute: [
+        { from: 698.46, at: 0, seconds: 0.05, gain: 0.07, wave: "triangle" },
+        { from: 466.16, at: 0.05, seconds: 0.08, gain: 0.07, wave: "triangle" }
+    ],
+    unmute: [
+        { from: 466.16, at: 0, seconds: 0.05, gain: 0.07, wave: "triangle" },
+        { from: 698.46, at: 0.05, seconds: 0.08, gain: 0.07, wave: "triangle" }
+    ],
+    /**
+     * You stopped hearing the call, or started again. Lower and a little longer
+     * than the microphone's pair, on a square wave kept well down: the press
+     * that takes the whole room away should not be mistaken for the one that
+     * only takes your voice out of it.
+     */
+    deafen: [
+        { from: 392.0, at: 0, seconds: 0.07, gain: 0.04, wave: "square" },
+        { from: 261.63, at: 0.07, seconds: 0.12, gain: 0.04, wave: "square" }
+    ],
+    undeafen: [
+        { from: 261.63, at: 0, seconds: 0.07, gain: 0.04, wave: "square" },
+        { from: 392.0, at: 0.07, seconds: 0.12, gain: 0.04, wave: "square" }
+    ],
+    /**
+     * Push to talk opened the microphone, or let it go.
+     *
+     * One note each, and the quietest thing a call makes: it answers a key that
+     * is pressed every few seconds, so anything longer than a tick is a sound
+     * somebody learns to hate by the end of the first meeting. One note is also
+     * what keeps it apart from every two-note event above.
+     */
+    pttOn: [{ from: 1174.66, at: 0, seconds: 0.035, gain: 0.05 }],
+    pttOff: [{ from: 880.0, at: 0, seconds: 0.035, gain: 0.05 }],
+    /**
+     * Somebody started watching your screen, or stopped. Played only to the
+     * person sharing, as Discord does, and quieter than a screen going up: it
+     * says who is looking, not that anything changed in the call. One note on
+     * the share's own triangle wave, sliding up or down: one note keeps it apart
+     * from the two- and three-note events, and the wave from push to talk.
+     */
+    viewerJoin: [{ from: 783.99, to: 1046.5, at: 0, seconds: 0.12, gain: 0.06, wave: "triangle" }],
+    viewerLeave: [{ from: 1046.5, to: 783.99, at: 0, seconds: 0.12, gain: 0.06, wave: "triangle" }],
+    /**
      * You hung up, or the call ended under you.
      *
      * Three notes falling away rather than two, and the last one held: the same
@@ -225,6 +286,135 @@ export const SOUNDS: Record<CallSound, readonly Note[]> = {
 };
 
 /**
+ * The seasonal sound packs, played while a season is on unless the account
+ * turned its pack off (see `seasons` in @polaris/core). Like Discord's, a pack
+ * recasts every sound: the ring, the message blip, and what a call is followed
+ * by - arriving, leaving, a screen, a hand, the microphone and the headphones.
+ *
+ * The ring and the message are written for each season. The rest are the
+ * ordinary sounds with the season's color on them (`recast`): the same notes
+ * in the same number, order, timing and wave - which is what tells them apart,
+ * see `call-sound-shapes` - moved into the season's key and given its touch.
+ *
+ * Each ring keeps the default's skeleton - three overlapping bells, a breath,
+ * the same three again, at the same gain and on the same timings - so what
+ * `call-ring` proves about loudness and fit holds for every pack, and
+ * `seasonal-sounds` checks that it does. What changes is the notes and the
+ * wave: that is what makes a season recognizable in the first half-second.
+ */
+function ringOf(
+    notes: readonly [number, number, number],
+    extra: Partial<Note> = {}
+): readonly Note[] {
+    const [a, b, c] = notes;
+    return [
+        { from: a, at: 0, seconds: 1, gain: RING_GAIN, bell: true, ...extra },
+        { from: b, at: 0.16, seconds: 1, gain: RING_GAIN, bell: true, ...extra },
+        { from: c, at: 0.32, seconds: 1.2, gain: RING_GAIN, bell: true, ...extra },
+        { from: a, at: 1.1, seconds: 1, gain: RING_GAIN, bell: true, ...extra },
+        { from: b, at: 1.26, seconds: 1, gain: RING_GAIN, bell: true, ...extra },
+        { from: c, at: 1.42, seconds: 1.3, gain: RING_GAIN, bell: true, ...extra }
+    ];
+}
+
+/** The sounds a call is followed by, which every pack recasts rather than
+ *  rewrites. The ring and the message are not among them. */
+export const RECAST: readonly CallSound[] = [
+    "join",
+    "leave",
+    "shareOn",
+    "shareOff",
+    "hangUp",
+    "handUp",
+    "mute",
+    "unmute",
+    "deafen",
+    "undeafen",
+    "pttOn",
+    "pttOff",
+    "viewerJoin",
+    "viewerLeave"
+];
+
+/** What a season does to an ordinary sound: a pitch it moves to, and a touch. */
+const SEASON_COLOUR: Record<Season, { ratio: number; touch: (note: Note) => Partial<Note> }> = {
+    // Down a minor third, each note sagging a semitone as it sounds.
+    halloween: { ratio: 0.8409, touch: (note) => ({ to: (note.to ?? note.from) * 0.944 }) },
+    // Up a fourth and struck like a bell: sleigh bells, not a whistle.
+    winter: { ratio: 1.3348, touch: () => ({ bell: true }) },
+    newYear: { ratio: 1.5, touch: () => ({ bell: true }) },
+    lunarNewYear: { ratio: 1.122, touch: () => ({ bell: true }) }
+};
+
+/** An ordinary sound in a season's color. Count, order, timing, loudness and
+ *  wave are kept; only the pitch and the touch change. */
+export function recast(notes: readonly Note[], season: Season): readonly Note[] {
+    const { ratio, touch } = SEASON_COLOUR[season];
+    return notes.map((note) => {
+        const moved = {
+            ...note,
+            from: note.from * ratio,
+            ...(note.to ? { to: note.to * ratio } : {})
+        };
+        return { ...moved, ...touch(moved) };
+    });
+}
+
+function recastAll(season: Season): Partial<Record<CallSound, readonly Note[]>> {
+    return Object.fromEntries(RECAST.map((name) => [name, recast(SOUNDS[name], season)]));
+}
+
+export const SEASONAL_SOUNDS: Record<Season, Partial<Record<CallSound, readonly Note[]>>> = {
+    /** A minor triad sliding down a semitone on a triangle: a theremin, roughly. */
+    halloween: {
+        ...recastAll("halloween"),
+        ring: ringOf([440, 523.25, 659.25], { wave: "triangle" }).map((note) => ({
+            ...note,
+            to: note.from * 0.944
+        })),
+        // Rising, with each note sliding up a semitone: a message arriving must
+        // not sound like somebody leaving.
+        message: [
+            { from: 440, to: 466.16, at: 0, seconds: 0.07, gain: 0.05, wave: "triangle" },
+            { from: 659.25, to: 698.46, at: 0.06, seconds: 0.1, gain: 0.05, wave: "triangle" }
+        ]
+    },
+    /** Sleigh bells: a major arpeggio high up, struck quickly. */
+    winter: {
+        ...recastAll("winter"),
+        ring: ringOf([783.99, 987.77, 1174.66]),
+        message: [
+            { from: 1318.51, at: 0, seconds: 0.06, gain: 0.05, bell: true },
+            { from: 1567.98, at: 0.05, seconds: 0.09, gain: 0.05, bell: true }
+        ]
+    },
+    /** A fanfare climbing to the octave, and a three-note sparkle. */
+    newYear: {
+        ...recastAll("newYear"),
+        ring: ringOf([523.25, 659.25, 1046.5]),
+        message: [
+            { from: 1046.5, at: 0, seconds: 0.04, gain: 0.05 },
+            { from: 1318.51, at: 0.035, seconds: 0.04, gain: 0.05 },
+            { from: 1567.98, at: 0.07, seconds: 0.08, gain: 0.05 }
+        ]
+    },
+    /** Pentatonic, the way a festival tune is: D, E and A. */
+    lunarNewYear: {
+        ...recastAll("lunarNewYear"),
+        ring: ringOf([587.33, 659.25, 880]),
+        message: [
+            { from: 587.33, at: 0, seconds: 0.06, gain: 0.05, bell: true },
+            { from: 880, at: 0.05, seconds: 0.09, gain: 0.05, bell: true }
+        ]
+    }
+};
+
+/** What a sound is made of right now: the season's version where it has one. */
+export function notesFor(name: CallSound, season: Season | null = soundSeason()): readonly Note[] {
+    return (season ? SEASONAL_SOUNDS[season][name] : undefined) ?? SOUNDS[name];
+}
+
+/**
  * How often each ring repeats, and the longest either goes on for.
  *
  * One interval per sound rather than one for both, because they are two
@@ -244,14 +434,18 @@ export const RING_FOR_MS = 45_000;
  * How many passes cover the span a ring is allowed to ring for.
  *
  * Every one of them is scheduled on the audio clock the moment the ring starts,
- * and that is the whole point rather than an optimisation: a repeat driven by
+ * and that is the whole point rather than an optimization: a repeat driven by
  * `setInterval` is throttled to about once a minute in a tab nobody is looking
  * at, which is every tab a call arrives in. The ring rang once and then stopped
  * for the rest of its forty-five seconds, and the code looked correct - the
  * timer was simply not being run. The audio thread is not throttled.
+ *
+ * Only the passes that finish inside the span: each is shorter than its
+ * interval, so a pass that starts a whole interval before the end is heard to its
+ * end and none is still sounding after the ring has given up.
  */
-export function ringPasses(name: "ring" | "ringBack"): number {
-    return Math.max(1, Math.ceil(RING_FOR_MS / RING_EVERY_MS[name]));
+export function ringPasses(name: "ring" | "ringBack", forMs: number = RING_FOR_MS): number {
+    return Math.max(1, Math.floor(forMs / RING_EVERY_MS[name]));
 }
 
 /** How loud a tone is by default. Low: these play over whatever the reader is
@@ -273,6 +467,29 @@ const TWELFTH_SHARE = 0.12;
 
 let context: AudioContext | null = null;
 
+/** An audio context that can be told where to play - Chromium 110 and later. */
+type Routable = AudioContext & { sinkId?: unknown; setSinkId?: (id: string) => Promise<void> };
+
+/**
+ * Play these tones through the output the call was set to, not the system's.
+ *
+ * The call's voices go wherever its speaker picker says (`speaker-device`), and
+ * these did not: somebody on a headset heard the call in it and everything else
+ * - an incoming ring above all - out of the speakers the system prefers, which
+ * on a desk is often a monitor turned down or a pair switched off. So a second
+ * call ringing in the middle of the first one rang, card and all, somewhere
+ * nobody could hear it. An empty id is the system's own choice, which is what
+ * "Default" means. Failures are swallowed for the same reasons the picker
+ * swallows them: a browser that cannot do it, a device since unplugged - the
+ * tone then plays where it always did.
+ */
+function followSpeaker(ctx: Routable): void {
+    if (typeof ctx.setSinkId !== "function") return;
+    const chosen = speakerDevice() ?? "";
+    if (ctx.sinkId === chosen) return;
+    void ctx.setSinkId(chosen).catch(() => undefined);
+}
+
 /** The one audio context, made the first time something is played. */
 function audio(): AudioContext | null {
     if (typeof window === "undefined") return null;
@@ -280,7 +497,16 @@ function audio(): AudioContext | null {
         window.AudioContext ??
         (window as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
-    context ??= new Ctor();
+    if (!context) {
+        const made: Routable = new Ctor();
+        context = made;
+        // Changed in this tab, or in another one: a ring already sounding moves
+        // with it, the way the call's own voices do.
+        const follow = () => followSpeaker(made);
+        window.addEventListener(SPEAKER_CHANGED, follow);
+        window.addEventListener("storage", follow);
+    }
+    followSpeaker(context as Routable);
     // Suspended is the ordinary state for a context made before the reader
     // pressed anything. Resuming is refused rather than throwing, and the next
     // sound tries again.
@@ -291,9 +517,15 @@ function audio(): AudioContext | null {
 /** One pass of a sound, scheduled to begin at `start` on the audio clock, and
  *  the oscillators it will use - which is what lets a ring scheduled minutes
  *  ahead be silenced the moment somebody answers. */
-function schedule(ctx: AudioContext, name: CallSound, start: number, level: number): OscillatorNode[] {
+function schedule(
+    ctx: AudioContext,
+    name: CallSound,
+    start: number,
+    level: number,
+    season: Season | null = soundSeason()
+): OscillatorNode[] {
     const made: OscillatorNode[] = [];
-    for (const note of SOUNDS[name]) {
+    for (const note of notesFor(name, season)) {
         // One partial, or three of them. `sound` is the whole note: the tone
         // itself is the first call and a bell adds its octave and its twelfth
         // over the top, each quieter and all fading together.
@@ -305,15 +537,22 @@ function schedule(ctx: AudioContext, name: CallSound, start: number, level: numb
     return made;
 }
 
-/** Play one sound, once. Does nothing at all where audio is not available. */
-export function playCallSound(name: CallSound): void {
-    // The account's volume, applied to every tone here. Zero is silence rather
-    // than a scheduled tone: a gain ramp to zero throws.
-    const level = soundGain();
+/** Play one sound, once - the season's version where one is in force, or the
+ *  named season's for a preview. Does nothing at all where audio is not
+ *  available. */
+export function playCallSound(
+    name: CallSound,
+    season: Season | null = soundSeason(),
+    scale: number = 1
+): void {
+    // The account's volume, applied to every tone here, times the call's own
+    // output volume for a sound played in a call (`call-cues`). Zero is
+    // silence rather than a scheduled tone: a gain ramp to zero throws.
+    const level = soundGain() * scale;
     if (level <= 0) return;
     const ctx = audio();
     if (!ctx) return;
-    schedule(ctx, name, ctx.currentTime, level);
+    schedule(ctx, name, ctx.currentTime, level, season);
 }
 
 /**
@@ -395,16 +634,20 @@ function sound(
  * Ring until the returned function is called, or until it gives up.
  *
  * The first pass is immediate: a ring that waits for its own interval before the
- * first sound is a ring that is missed.
+ * first sound is a ring that is missed. `forMs` shortens the span for a ring
+ * that started part of the way through it - the caller's tone, resumed.
  */
-export function startRinging(name: "ring" | "ringBack" = "ring"): () => void {
+export function startRinging(
+    name: "ring" | "ringBack" = "ring",
+    forMs: number = RING_FOR_MS
+): () => void {
     const level = soundGain();
     const ctx = level > 0 ? audio() : null;
     if (!ctx) return () => undefined;
 
     const every = RING_EVERY_MS[name] / 1000;
     const made: OscillatorNode[] = [];
-    for (let pass = 0; pass < ringPasses(name); pass += 1) {
+    for (let pass = 0; pass < ringPasses(name, forMs); pass += 1) {
         made.push(...schedule(ctx, name, ctx.currentTime + pass * every, level));
     }
     return () => {

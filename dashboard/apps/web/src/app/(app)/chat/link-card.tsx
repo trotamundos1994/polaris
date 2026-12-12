@@ -12,7 +12,9 @@ import { cn } from "@polaris/ui";
 import { useTranslations } from "@/components/i18n/i18n-provider";
 import { Play } from "lucide-react";
 import { usableAccent } from "@/lib/chat/accent";
+import { useDisplayFormat } from "@/components/display-format";
 import type { ChatMessageView } from "@/lib/chat/messages";
+import type { SteamDetails } from "@/lib/chat/steam";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { SOUND_START, embedMuted, setEmbedMuted, soundStep } from "./embed-sound";
 import {
@@ -76,6 +78,135 @@ const assumeSecure = () => true;
  * card does not announce the reader to whoever runs the page.
  */
 export function LinkCard({ preview }: { preview: NonNullable<ChatMessageView["preview"]> }) {
+    if (preview.steam) return <SteamCard preview={preview} steam={preview.steam} />;
+    return <PageCard preview={preview} />;
+}
+
+/**
+ * A game on Steam, laid out the way Discord's Steam card is: the same card chrome
+ * as every other link here, the store's name, the game as a link, its short
+ * description, then two fields side by side - what it costs (with the sale, when
+ * there is one) and how many people recommend it - and the store's header
+ * picture across the whole card underneath.
+ *
+ * The title and the picture open the store page; the rest is text you can select.
+ */
+function SteamCard({
+    preview,
+    steam
+}: {
+    preview: NonNullable<ChatMessageView["preview"]>;
+    steam: SteamDetails;
+}) {
+    const t = useTranslations("chat");
+    const format = useDisplayFormat();
+    const accent = usableAccent(preview.accent);
+    const edge = accent ? { borderLeftColor: accent } : undefined;
+
+    const price = steam.free ? (
+        <span>{t("linkCard.free")}</span>
+    ) : steam.price ? (
+        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            {steam.price.discount > 0 && steam.price.initial && (
+                <span
+                    className="text-foreground-subtle line-through"
+                    aria-label={t("linkCard.wasPrice", { price: steam.price.initial })}
+                >
+                    {steam.price.initial}
+                </span>
+            )}
+            <span>{steam.price.final}</span>
+            {steam.price.discount > 0 && (
+                <span className="rounded bg-success-soft px-1 text-[0.6875rem] font-semibold text-success-ink">
+                    -{steam.price.discount}%
+                </span>
+            )}
+        </span>
+    ) : null;
+    const release = steam.comingSoon ? steam.releaseDate || t("linkCard.comingSoon") : null;
+    const recommended =
+        typeof steam.recommendations === "number" && steam.recommendations > 0
+            ? format.number(steam.recommendations, { maximumFractionDigits: 0 })
+            : null;
+
+    return (
+        <div
+            data-card="steam"
+            style={edge}
+            className="mt-1 flex max-w-lg flex-col gap-2 rounded-md border border-border border-s-2 border-s-primary bg-card p-3"
+        >
+            <span className="flex min-w-0 flex-col gap-1">
+                <span className="truncate text-[0.6875rem] text-muted-foreground">
+                    {/* i18n-ignore: the store's name */}
+                    {preview.siteName || "Steam"}
+                </span>
+                <a
+                    href={preview.url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    title={preview.title}
+                    className="line-clamp-2 break-words text-sm font-semibold text-primary hover:underline"
+                >
+                    {preview.title || preview.url}
+                </a>
+                {preview.description && (
+                    <span className="line-clamp-4 break-words text-xs text-muted-foreground">
+                        {preview.description}
+                    </span>
+                )}
+            </span>
+            {(price || release || recommended) && (
+                <dl className="grid grid-cols-2 gap-3 text-xs">
+                    {price && (
+                        <div className="min-w-0">
+                            <dt className="font-semibold text-foreground">{t("linkCard.price")}</dt>
+                            <dd className="mt-0.5 text-foreground">{price}</dd>
+                        </div>
+                    )}
+                    {release && (
+                        <div className="min-w-0">
+                            <dt className="truncate font-semibold text-foreground">
+                                {t("linkCard.release")}
+                            </dt>
+                            <dd className="mt-0.5 break-words text-foreground">{release}</dd>
+                        </div>
+                    )}
+                    {recommended && (
+                        <div className="min-w-0">
+                            <dt className="truncate font-semibold text-foreground">
+                                {t("linkCard.recommendations")}
+                            </dt>
+                            <dd className="mt-0.5 text-foreground">{recommended}</dd>
+                        </div>
+                    )}
+                </dl>
+            )}
+            {preview.hasImage && (
+                <a
+                    href={preview.url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    tabIndex={-1}
+                    aria-hidden
+                    className="block"
+                >
+                    {/* The store's header picture is 460x215; the box is reserved at
+                        that ratio so the conversation does not jump when it lands. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element -- fetched through Polaris, no loader wanted */}
+                    <img
+                        src={`/api/chat/links/${preview.id}/image`}
+                        alt=""
+                        loading="lazy"
+                        className="aspect-[460/215] w-full rounded-md bg-muted object-cover"
+                    />
+                </a>
+            )}
+        </div>
+    );
+}
+
+/** Any other link: a description, or a player for the sites in `embeds.ts`. */
+function PageCard({ preview }: { preview: NonNullable<ChatMessageView["preview"]> }) {
     const t = useTranslations("chat");
     const [playing, setPlaying] = useState(false);
     /** Which load of the player this is. A player that reports it could not
@@ -102,7 +233,7 @@ export function LinkCard({ preview }: { preview: NonNullable<ChatMessageView["pr
         return playable && (!playable.needsParent || secure) ? playable : null;
     }, [address, secure]);
 
-    // The edge takes the site's own colour when it has published a usable one,
+    // The edge takes the site's own color when it has published a usable one,
     // so a video reads as YouTube at a glance. Everything else keeps Polaris'
     // accent.
     const accent = usableAccent(preview.accent);
@@ -179,7 +310,7 @@ export function LinkCard({ preview }: { preview: NonNullable<ChatMessageView["pr
             <div
                 style={edge}
                 className={cn(
-                    "mt-1 flex flex-col gap-2 rounded-md border border-border border-l-2 border-l-primary bg-card p-2",
+                    "mt-1 flex flex-col gap-2 rounded-md border border-border border-s-2 border-s-primary bg-card p-2",
                     CARD_WIDTHS[embed.shape]
                 )}
             >
@@ -255,7 +386,7 @@ export function LinkCard({ preview }: { preview: NonNullable<ChatMessageView["pr
             style={edge}
             target="_blank"
             rel="noreferrer noopener"
-            className="mt-1 flex max-w-lg gap-3 rounded-md border border-border border-l-2 border-l-primary bg-card p-2 transition-colors hover:bg-card-hover"
+            className="mt-1 flex max-w-lg gap-3 rounded-md border border-border border-s-2 border-s-primary bg-card p-2 transition-colors hover:bg-card-hover"
         >
             {preview.hasImage && (
                 // eslint-disable-next-line @next/next/no-img-element -- one thumbnail, fetched through Polaris, no loader wanted

@@ -11,7 +11,7 @@
  *
  * The language picker is exercised through a stand-in for the design system's
  * dropdown (a native one, which jsdom can operate): what is under test is the
- * card's own behaviour - it moves at once, and moves back with the reason when
+ * card's own behavior - it moves at once, and moves back with the reason when
  * the save is refused.
  */
 
@@ -27,8 +27,11 @@ vi.mock("next/navigation", () => ({
     useRouter: () => ({ push: () => undefined, refresh: () => undefined })
 }));
 vi.mock("@/lib/auth-client", () => ({ signOut: async () => undefined }));
-vi.mock("@/components/presence-store", () => ({ usePresenceRefresh: () => () => undefined, usePresence: () => null }));
-vi.mock("@/app/(app)/account/sessions/actions", () => ({ noteSignOutAction: async () => undefined }));
+vi.mock("@/components/presence-store", () => ({
+    usePresenceRefresh: () => () => undefined,
+    usePresence: () => null
+}));
+vi.mock("@/components/device-accounts", () => ({ AccountSwitcherDialog: () => null }));
 vi.mock("@/app/(app)/account/preferences/actions", () => ({
     presenceNowAction: async () => ({}),
     setPresenceAction: async () => ({}),
@@ -36,8 +39,8 @@ vi.mock("@/app/(app)/account/preferences/actions", () => ({
 }));
 vi.mock("@polaris/ui", async (original) => ({
     ...(await original<typeof import("@polaris/ui")>()),
-    // A native dropdown in place of the design system's, so the test can pick
-    // from it. Only the language card is operated through it.
+    // Native dropdowns in place of the design system's, so the test can read
+    // and pick from them. Only the language card is operated through one.
     Select: ({
         value,
         onValueChange,
@@ -51,14 +54,54 @@ vi.mock("@polaris/ui", async (original) => ({
         disabled?: boolean;
         "aria-label"?: string;
     }) => (
-        <select aria-label={label} value={value} disabled={disabled} onChange={(event) => onValueChange(event.target.value)}>
+        <select
+            aria-label={label}
+            value={value}
+            disabled={disabled}
+            onChange={(event) => onValueChange(event.target.value)}
+        >
             {options.map((option) => (
                 <option key={option.value} value={option.value}>
                     {option.label}
                 </option>
             ))}
         </select>
+    ),
+    LanguageSelect: ({
+        value,
+        onValueChange,
+        languages,
+        disabled,
+        "aria-label": label
+    }: {
+        value: string;
+        onValueChange: (value: string) => void;
+        languages: { value: string; label?: string }[];
+        disabled?: boolean;
+        "aria-label"?: string;
+    }) => (
+        <select
+            aria-label={label}
+            value={value}
+            disabled={disabled}
+            onChange={(event) => onValueChange(event.target.value)}
+        >
+            {languages.map((language) => (
+                <option key={language.value} value={language.value}>
+                    {language.label}
+                </option>
+            ))}
+        </select>
     )
+}));
+
+// The rail marks an app read through the launcher's action, which reaches the
+// server; the bell's provider does too.
+vi.mock("@/app/(app)/launcher-waiting-actions", () => ({
+    markLauncherReadAction: async () => ({})
+}));
+vi.mock("@/components/notifications/notifications-provider", () => ({
+    useHoldConversationNotices: () => () => ({ settle: () => undefined, abandon: () => undefined })
 }));
 
 const { AppSidebar } = await import("@/components/app-sidebar");
@@ -86,16 +129,18 @@ describe("the rail", () => {
         const markup = renderToStaticMarkup(withMessages(<AppSidebar />));
         expect(markup).toContain("My account</p>");
         expect(markup).toContain("Security</p>");
-        expect(markup).toContain(">Sessions<");
-        expect(markup).toContain(">Password &amp; 2FA<");
+        expect(markup).toContain(">Sessions &amp; devices<");
+        expect(markup).toContain(">Password &amp; sign-in<");
+        expect(markup).toContain(">Recovery<");
     });
 
     it("reads in Spanish for a Spanish reader", () => {
         const markup = renderToStaticMarkup(withMessages(<AppSidebar />, "es-ES"));
         expect(markup).toContain("Mi cuenta</p>");
         expect(markup).toContain("Seguridad</p>");
-        expect(markup).toContain(">Sesiones<");
-        expect(markup).not.toContain(">Sessions<");
+        expect(markup).toContain(">Sesiones y dispositivos<");
+        expect(markup).toContain(">Recuperar<");
+        expect(markup).not.toContain(">Sessions &amp; devices<");
     });
 });
 
@@ -161,7 +206,9 @@ describe("the language card", () => {
     it("sends nothing when the language picked is the one in use", () => {
         const save = vi.fn(async () => ({}));
         render(withMessages(<LanguageCard current="es-ES" save={save} />, "es-ES"));
-        fireEvent.change(screen.getByRole("combobox", { name: "Idioma" }), { target: { value: "es-ES" } });
+        fireEvent.change(screen.getByRole("combobox", { name: "Idioma" }), {
+            target: { value: "es-ES" }
+        });
         expect(save).not.toHaveBeenCalled();
     });
 

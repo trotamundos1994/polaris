@@ -11,7 +11,7 @@ import { z } from "zod";
 import {
     EVENT_KINDS,
     EVENT_STATE_KEY,
-    PARKOUR_SHAPES,
+    PARKOUR_SHAPES_BEFORE,
     presetSchema,
     rewardSchema,
     type EventPreset
@@ -23,6 +23,7 @@ import { bingoSchema } from "./kinds/bingo";
 import { fishSchema } from "./kinds/boss-fishing";
 import { stageSchema, stageLeftoverSchema } from "./kinds/stage";
 import { placeFromSchema, placeTrySchema, searchSummarySchema } from "./place-search";
+import { DECORATIONS } from "../seasonal";
 
 export const TRIGGERS = ["manual", "scheduled", "random"] as const;
 export type EventTrigger = (typeof TRIGGERS)[number];
@@ -59,7 +60,21 @@ export type Box = z.infer<typeof boxSchema>;
  * only inside the box - so nothing that was there before, and nothing anybody
  * else put down, is touched.
  */
-export const arenaSchema = z.object({ box: boxSchema, blocks: z.array(z.string()) });
+export const arenaSchema = z.object({
+    box: boxSchema,
+    blocks: z.array(z.string()),
+    /** The Polaris mod batch it was built by, called off before it comes down. */
+    batch: z.string().max(64).optional(),
+    /** The box counted as nothing but air before it went up, written down with
+     *  it: the only one its teardown sweeps whole (`arena.teardown`). Missing on
+     *  an arena from before it was kept, and on one not built into air - the
+     *  hill on the world's own ground - which keep the per-block removal alone. */
+    proved: boxSchema.optional(),
+    /** The air round it given a biome of its own (`hill.DEATH_BIOME`): where,
+     *  which biome its cells had, and which they were given - written down
+     *  before they were, so its teardown gives back exactly those. */
+    biome: z.object({ box: boxSchema, was: z.string(), now: z.string() }).optional()
+});
 export type Arena = z.infer<typeof arenaSchema>;
 
 export const GAMEMODES = ["survival", "creative", "adventure", "spectator"] as const;
@@ -68,11 +83,33 @@ export const GAMEMODES = ["survival", "creative", "adventure", "spectator"] as c
  *  own things: why, and the items that could not be put away, by id. */
 export const keptOutSchema = z.object({
     name: z.string(),
-    why: z.enum(["unread", "untakeable", "unsaved", "unsettled"]),
+    why: z.enum(["unread", "untakeable", "unsaved", "unsettled", "trash"]),
     items: z.array(z.string()).default([])
 });
 
 export type KeptOut = z.infer<typeof keptOutSchema>;
+
+/** Somebody not in the event held in adventure mode near its space
+ *  (`kinds/outsiders`): the game mode to give back, and whether they are held
+ *  now - kept once let go, so the end can owe it to whoever was off. */
+export const heldOutSchema = z.object({
+    name: z.string(),
+    mode: z.enum(GAMEMODES),
+    holding: z.boolean().default(true)
+});
+
+export type HeldOut = z.infer<typeof heldOutSchema>;
+
+/** Somebody brought into an event from the Events screen rather than by typing
+ *  `join`: who, by whom - their user id, and their name as it read then - and when. */
+export const forcedSchema = z.object({
+    name: z.string(),
+    by: z.string(),
+    byName: z.string(),
+    at: z.number()
+});
+
+export type Forced = z.infer<typeof forcedSchema>;
 
 /**
  * A player an event took somewhere, and everything needed to put them back:
@@ -98,7 +135,23 @@ export const entrantSchema = z.object({
      *  back already. False for anybody taken in before the tag was given. */
     tagged: z.boolean().default(false),
     /** What they carried, kept until it is given back (`kinds/stash`). */
-    stash: stashSchema.nullable().default(null)
+    stash: stashSchema.nullable().default(null),
+    /**
+     * Only on an entrant brought in by the version that moved their spawn
+     * point into the arena (#521): where they respawned before, put back at
+     * the end (`arena.spawnBack`), null for the world's spawn - none of their
+     * own, or none that could be read. Never written now: an event no longer
+     * touches a spawn point, so it is absent on everybody brought in since.
+     */
+    spawn: z
+        .object({
+            dimension: z.string(),
+            x: z.number().int(),
+            y: z.number().int(),
+            z: z.number().int()
+        })
+        .nullable()
+        .optional()
 });
 export type Entrant = z.infer<typeof entrantSchema>;
 
@@ -117,7 +170,7 @@ function asBegun(value: unknown): unknown {
     const { kind, options } = value as { kind?: unknown; options?: unknown };
     if (kind !== "parkour" || typeof options !== "object" || options === null) return value;
     if ("shapes" in options) return value;
-    return { ...value, options: { ...options, shapes: [...PARKOUR_SHAPES] } };
+    return { ...value, options: { ...options, shapes: [...PARKOUR_SHAPES_BEFORE] } };
 }
 
 export const runSchema = z.object({
@@ -155,7 +208,10 @@ export const runSchema = z.object({
             dz: z.number().int(),
             radius: z.number().int(),
             sprint: z.boolean(),
-            leader: z.string().nullable()
+            leader: z.string().nullable(),
+            /** The blows each fighter has taken since they were last thrown off
+             *  or a round began: how far the next one throws them (`hill.knockbackLines`). */
+            hits: z.record(z.string(), z.number().int()).default({})
         })
         .nullable()
         .default(null),
@@ -192,6 +248,8 @@ export const runSchema = z.object({
     /** Everybody kept out because what they carried could not all be put away
      *  safely, and why (`stash-service`). */
     keptOut: z.array(keptOutSchema).default([]),
+    /** Who was brought in from the Events screen (`forceJoin`). */
+    forced: z.array(forcedSchema).default([]),
     /** Its results are being handed out; never played again from here. */
     finishing: z.boolean().default(false),
     /** Treasure hunt: every chest it put down, and who opened each. Kept so the
@@ -222,12 +280,23 @@ export const runSchema = z.object({
      *  coordinates, only ones nobody held before it - let go at the end. */
     chunks: z.array(z.object({ x: z.number().int(), z: z.number().int() })).default([]),
     /** Meteor shower: every meteor that landed, with each ore block of it the
-     *  event placed into air and that is still there as far as it knows - the
-     *  only blocks the end may take away. */
+     *  event placed into air and that is still there as far as it knows, and
+     *  its infection - the only blocks the end may take away. */
     meteors: z
         .array(
             pointSchema.extend({
-                blocks: z.array(pointSchema.extend({ block: z.string() })).default([])
+                blocks: z.array(pointSchema.extend({ block: z.string() })).default([]),
+                /** Its scorched rim, each block put into air and still there as
+                 *  far as it knows (`meteor-shower.crustCells`): taken away at
+                 *  the end only while still exactly that block. Never scored. */
+                crust: z.array(pointSchema.extend({ block: z.string() })).default([]),
+                /** Every cell its infection was put into air at, or is about to
+                 *  be (`meteor-infection.ts`) - cleared at the end only while
+                 *  still a vein. */
+                infected: z.array(pointSchema).default([]),
+                /** Every cell its infection was tried at and did not take -
+                 *  never tried again, and counted towards its bound. */
+                missed: z.array(pointSchema).default([])
             })
         )
         .default([]),
@@ -248,6 +317,8 @@ export const runSchema = z.object({
     /** Taken from and then kept out (`keptOut`), and not yet put back or given
      *  back their things: never played, only sent home at the end. */
     sentOut: z.array(entrantSchema).default([]),
+    /** Who not in it is held near its space, and was (`kinds/outsiders`). */
+    heldOut: z.array(heldOutSchema).default([]),
     /** How the kit it handed out is marked, and which items it was. */
     marker: z.enum(MARKERS).nullable().default(null),
     kit: z.array(z.string()).default([]),
@@ -262,6 +333,9 @@ export const runSchema = z.object({
     /** A trivia game: the bank's questions the server asked lately, as it
      *  started - asked after the others (`trivia-bank.ordered`). */
     triviaSkip: z.array(z.string()).default([]),
+    /** Hide and seek: who sought first in the last one, as it started - drawn
+     *  again only when there are not enough others (`hide-and-seek.seekersFor`). */
+    seekersBefore: z.array(z.string()).max(16).default([]),
     /** A build battle: the building is over and the vote is on. */
     voting: z.boolean().default(false),
     /** A build battle: the [Done] button has been offered to the builders. */
@@ -275,6 +349,23 @@ export const runSchema = z.object({
      *  state - flags, who is out, who holds the potato - read with that kind's
      *  own schema, so a run saved by an older Polaris still reads. */
     game: z.record(z.unknown()).nullable().default(null),
+    /** The season its arena or structure was dressed for, and what the server
+     *  could show of it (`kinds/arena-decor.Dressing`): written with what it
+     *  built, before a block of it went in, and read by the event's ambience
+     *  (`season-ambience.ts`). Null undressed - out of season, switched off, or
+     *  a run saved before it. */
+    season: z
+        .object({
+            season: z.enum(DECORATIONS),
+            era: z.object({
+                lanterns: z.boolean(),
+                soulLanterns: z.boolean(),
+                snowflakes: z.boolean().optional(),
+                components: z.boolean().optional()
+            })
+        })
+        .nullable()
+        .default(null),
     /** A world boss: which one was drawn, and how its fight stands. */
     boss: bossStateSchema.nullable().default(null),
     /** A villager defense: its villager, written down before it is summoned. */
@@ -371,7 +462,8 @@ export type OwedLines = z.infer<typeof owedLinesSchema>;
  * An arena an event has ended with and not yet been able to take down, because
  * somebody who was in it is not online to be taken back: logging in, they are
  * in it, enclosed and safe, rather than in the air where it was. The sweep puts
- * them back when they are on, and takes it down once nobody is left in it.
+ * them back when they are on, and takes it down once nobody is left in it -
+ * and keeps it while its box, all air before, still holds blocks once down.
  */
 const arenaLeftoverSchema = z.object({
     id: z.string(),
@@ -385,7 +477,12 @@ const arenaLeftoverSchema = z.object({
     gamerules: z.record(z.string()).default({}),
     /** The chunks held before the event, which letting its own go must spare. */
     keepForced: z.array(z.string()).nullable().default(null),
-    createdAt: z.number()
+    createdAt: z.number(),
+    /** How many times it was taken down and still found blocks in its box. */
+    checks: z.number().int().min(0).optional(),
+    /** The blocks still in its box once it was given up on: no longer tried by
+     *  the sweep, shown on the event's screen with where they are. */
+    remains: z.number().int().min(0).nullable().optional()
 });
 
 export type ArenaLeftover = z.infer<typeof arenaLeftoverSchema>;
@@ -411,6 +508,8 @@ export const eventStateSchema = z.object({
     scheduleRuns: z.record(z.number()).default({}),
     /** The bank's trivia questions asked lately, oldest first. */
     triviaSeen: z.array(z.string()).default([]),
+    /** Who sought first in the last hide and seek that got going. */
+    lastSeekers: z.array(z.string()).max(16).default([]),
     /** Events won, by lowercased player name - kept apart from the history,
      *  which forgets. Null on a server that has not finished one since this was
      *  kept, where the history is counted instead. */
@@ -437,7 +536,12 @@ export const PENDING_MAX = 200;
 /** How many players may be owed lines at once, the oldest let go first. */
 export const OWED_LINES_MAX = 200;
 
-/** Owed lines still in time, `added` replacing any owed the same player for the same reason. */
+/** The reason a held outsider's own game mode is owed (`kinds/outsiders`):
+ *  mostly owed to somebody already let go, so the first to make room. */
+export const HELD_OUT_REASON = "held-out";
+
+/** Owed lines still in time, `added` replacing any owed the same player for the same reason.
+ *  Over the cap, the oldest `HELD_OUT_REASON` ones go first, then the oldest of the rest. */
 export function withOwedLines(
     owed: readonly OwedLines[],
     added: readonly OwedLines[],
@@ -445,9 +549,13 @@ export function withOwedLines(
 ): OwedLines[] {
     const key = (one: OwedLines) => `${one.player.toLowerCase()} ${one.reason}`;
     const replaced = new Set(added.map(key));
-    return [...owed.filter((one) => !replaced.has(key(one))), ...added]
-        .filter((one) => one.until > now)
-        .slice(-OWED_LINES_MAX);
+    const live = [...owed.filter((one) => !replaced.has(key(one))), ...added].filter(
+        (one) => one.until > now
+    );
+    const over = live.length - OWED_LINES_MAX;
+    if (over <= 0) return live;
+    const dropped = new Set(live.filter((one) => one.reason === HELD_OUT_REASON).slice(0, over));
+    return live.filter((one) => !dropped.has(one)).slice(-OWED_LINES_MAX);
 }
 
 export const EMPTY_EVENT_STATE: EventState = {
@@ -462,6 +570,7 @@ export const EMPTY_EVENT_STATE: EventState = {
     lastKind: null,
     scheduleRuns: {},
     triviaSeen: [],
+    lastSeekers: [],
     wins: null,
     stageLeftovers: [],
     arenaLeftovers: []

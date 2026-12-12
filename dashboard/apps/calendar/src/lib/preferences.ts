@@ -11,6 +11,7 @@
  */
 
 import { z } from "zod";
+import { cleanText } from "./schemas";
 import { DEFAULT_POMODORO, pomodoroConfigSchema } from "./clock/model";
 
 const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -52,6 +53,12 @@ const fields = {
      *  area's list and its meeting planner, and the comparison under an event's
      *  times. */
     worldClock: z.array(zone).max(WORLD_CLOCK_MAX),
+    /** The name somebody chose for a world clock entry, by its zone: a town
+     *  found by name ("Alcobendas, Madrid, Spain") rather than the zone's city.
+     *  A zone with no entry shows its own city. */
+    worldClockNames: z
+        .record(zone, z.string().max(200).transform(cleanText).pipe(z.string().max(120)))
+        .refine((names) => Object.keys(names).length <= WORLD_CLOCK_MAX),
     /** Length of a new event, in minutes. */
     defaultDuration: z
         .number()
@@ -62,13 +69,23 @@ const fields = {
     speedyMeetings: z.boolean(),
     /** Reminders a new event starts with, in minutes relative to the start. */
     defaultAlarms: z.object({ timed: alarmMinutes, allDay: alarmMinutes }),
-    /** Events shown per day in the month view before "+N more"; 0 means all. */
-    eventLimit: z.number().int().min(0).max(20),
+    /** Events shown per day in the month view before "+N more": as many as
+     *  the day has room for ("fit", Google's way), all of them (0), or at most a
+     *  number. Stored as `monthEvents`: `eventLimit` was a number defaulting to
+     *  4, which cut a roomy day short (see `readPreferences`). */
+    monthEvents: z.union([z.literal("fit"), z.number().int().min(0).max(20)]),
     /** Open the full editor straight away instead of the quick popover. */
     skipPopover: z.boolean(),
     showTasks: z.boolean(),
     showDeclined: z.boolean(),
-    dimPast: z.boolean(),
+    /** Draw tasks already done (Google's "Show completed tasks"). */
+    showDoneTasks: z.boolean(),
+    /** Draw days and events that are over in a fainter shade. Off unless
+     *  somebody turns it on. Stored as `fadePast`: `dimPast` defaulted to on,
+     *  and since any change in settings stored the whole document it is `true`
+     *  in nearly every one whether or not somebody chose it, so it is not
+     *  read. */
+    fadePast: z.boolean(),
     keyboardShortcuts: z.boolean(),
     /** The hour day and week views scroll to first. */
     dayStart: hhmm,
@@ -102,14 +119,16 @@ export const DEFAULT_PREFERENCES: CalendarPreferences = {
     timezone: "auto",
     secondaryTimezone: null,
     worldClock: [],
+    worldClockNames: {},
     defaultDuration: 60,
     speedyMeetings: false,
     defaultAlarms: { timed: [-10], allDay: [-900] },
-    eventLimit: 4,
+    monthEvents: "fit",
     skipPopover: false,
     showTasks: true,
     showDeclined: true,
-    dimPast: true,
+    showDoneTasks: true,
+    fadePast: false,
     keyboardShortcuts: true,
     dayStart: "07:00",
     workingHours: { "1": WORKDAY, "2": WORKDAY, "3": WORKDAY, "4": WORKDAY, "5": WORKDAY },
@@ -143,6 +162,13 @@ export function readPreferences(raw: string | null | undefined): CalendarPrefere
         if (!(key in stored)) continue;
         const result = (schema as z.ZodTypeAny).safeParse(stored[key]);
         if (result.success) read[key] = result.data;
+    }
+    // The old `eventLimit`. Any change in settings stored the whole document,
+    // so 4 - the old default - is in nearly every one whether or not somebody
+    // chose it; it reads as the new default. Another number was chosen.
+    if (!("monthEvents" in stored) && "eventLimit" in stored && stored.eventLimit !== 4) {
+        const old = fields.monthEvents.safeParse(stored.eventLimit);
+        if (old.success && old.data !== "fit") read.monthEvents = old.data;
     }
     return read as CalendarPreferences;
 }

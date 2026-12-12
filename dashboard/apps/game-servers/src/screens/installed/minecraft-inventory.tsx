@@ -6,7 +6,7 @@
  * A list of ids and slot numbers is a faithful report and a useless picture: an
  * operator asked to check whether somebody is carrying a beacon reads thirty
  * rows, and "Slot 27" tells them nothing about where it is. The game already
- * solved this - armour down the side, three rows of nine, the hotbar under them -
+ * solved this - armor down the side, three rows of nine, the hotbar under them -
  * and an operator who plays the game reads that layout without being taught it,
  * so the panel borrows it rather than inventing a table.
  *
@@ -23,14 +23,20 @@
  * drawn in the slot it is waiting for, faded, and can be called back off it.
  */
 
-import { X } from "lucide-react";
+import { Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { type GameText, useGameText } from "../game-text";
 import { cn } from "@polaris/ui";
 import { ItemIcon } from "./minecraft-item-icon";
 import { itemLabel } from "../../lib/minecraft/items";
-import { isMovable } from "../../lib/minecraft/item-argument";
-import { enchantmentText, itemDetails, type ItemDetails } from "../../lib/minecraft/item-details";
+import { isMovable, replaceSlot } from "../../lib/minecraft/item-argument";
+import {
+    enchantmentText,
+    itemDetails,
+    potionEffectText,
+    potionLabel,
+    type ItemDetails
+} from "../../lib/minecraft/item-details";
 import {
     ARMOUR_SLOTS,
     HOTBAR_SLOTS,
@@ -42,7 +48,7 @@ import {
     type InventoryItem
 } from "../../lib/minecraft/inventory";
 
-/** A stack count sits on the item, so it is outlined in the slot's own colour to
+/** A stack count sits on the item, so it is outlined in the slot's own color to
  *  stay readable over whatever texture is under it - the game's own trick. */
 const COUNT_OUTLINE = {
     textShadow: [
@@ -85,6 +91,14 @@ export interface PendingStack {
     readonly count: number;
 }
 
+/**
+ * Changing the enchantments on the stack pointed at: offered with what opens the
+ * editor, or held back with the reason it cannot be done here and now.
+ */
+export type StackEnchanting =
+    | { readonly onOpen: (item: InventoryItem) => void }
+    | { readonly blocked: string };
+
 /** What a grid needs to be draggable. Absent on every screen that only reports. */
 export interface SlotHandlers {
     /** A stack was picked up. Null when the drag ended without a drop. */
@@ -101,12 +115,15 @@ export function InventoryGrid({
     items,
     pending,
     handlers,
-    onCancelPending
+    onCancelPending,
+    enchanting
 }: {
     items: readonly InventoryItem[];
     /** Stacks waiting for the player to join, drawn in the slot they will land in. */
     pending?: readonly PendingStack[];
     handlers?: SlotHandlers;
+    /** Absent where the grid only reports a bag. */
+    enchanting?: StackEnchanting;
     /** Called with a waiting stack's queued id to call it back off the slot. */
     onCancelPending?: (id: string) => void;
 }) {
@@ -183,13 +200,17 @@ export function InventoryGrid({
                 {waiting.size > 0 && ` ${t("inventory.waiting", { count: waiting.size })}`}
             </p>
             {items.length > 0 && (
-                <StackDetails item={shown} where={shown ? slotLabelIn(t, shown.slot) : ""} />
+                <StackDetails
+                    item={shown}
+                    where={shown ? slotLabelIn(t, shown.slot) : ""}
+                    {...(enchanting ? { enchanting } : {})}
+                />
             )}
         </div>
     );
 }
 
-/** A labelled block of slots. Nine to a row even on a phone: a bag that reflows
+/** A labeled block of slots. Nine to a row even on a phone: a bag that reflows
  *  to four columns is not the bag the operator is looking at in game. */
 function Section({
     label,
@@ -214,7 +235,11 @@ function Section({
     onInspect: (slot: number) => void;
     onCancelPending?: (id: string) => void;
 }) {
-    const template = { gridTemplateColumns: `repeat(${columns}, minmax(${SLOT_MIN}, 1fr))` };
+    // The nine-wide rows have no floor: on a phone the cells shrink with the
+    // dialog rather than pushing the ninth column out of it.
+    const template = {
+        gridTemplateColumns: `repeat(${columns}, minmax(${grow ? "0" : SLOT_MIN}, 1fr))`
+    };
 
     return (
         <div className={grow ? "flex min-w-0 flex-col gap-1" : "flex shrink-0 flex-col gap-1"}>
@@ -303,7 +328,7 @@ function Slot({
                 {pending.count > 1 && (
                     <span
                         style={COUNT_OUTLINE}
-                        className="pointer-events-none absolute bottom-0 right-0.5 text-[0.625rem] font-bold leading-none tabular-nums"
+                        className="pointer-events-none absolute bottom-0 end-0.5 text-[0.625rem] font-bold leading-none tabular-nums"
                     >
                         {pending.count}
                     </span>
@@ -317,7 +342,7 @@ function Slot({
                         title={t("inventory.callBack", { what })}
                         aria-label={t("inventory.callBackFrom", { what, where })}
                         onClick={() => onCancelPending(pending.id)}
-                        className="absolute -right-1 -top-1 rounded-full border border-border bg-surface p-0.5 text-muted-foreground transition-colors hover:text-danger"
+                        className="absolute -end-1 -top-1 rounded-full border border-border bg-surface p-0.5 text-muted-foreground transition-colors hover:text-danger"
                     >
                         <X className="size-2.5" />
                     </button>
@@ -384,7 +409,7 @@ function Slot({
                 handlers && !canDrag && "cursor-not-allowed"
             )}
         >
-            <ItemIcon id={item.id} className="size-full" />
+            <ItemIcon id={item.id} tag={item.data?.snbt} className="size-full" />
             {enchanted && (
                 <span
                     aria-hidden
@@ -394,7 +419,7 @@ function Slot({
             {item.count > 1 && (
                 <span
                     style={COUNT_OUTLINE}
-                    className="pointer-events-none absolute bottom-0 right-0.5 text-[0.625rem] font-bold leading-none tabular-nums"
+                    className="pointer-events-none absolute bottom-0 end-0.5 text-[0.625rem] font-bold leading-none tabular-nums"
                 >
                     {item.count}
                 </span>
@@ -411,6 +436,14 @@ function describe(t: GameText<"minecraft">, details: ItemDetails): string[] {
     if (details.stored.length > 0)
         lines.push(
             t("inventory.details.stored", { list: details.stored.map(enchantmentText).join(", ") })
+        );
+    if (details.potion)
+        lines.push(t("inventory.details.potion", { name: potionLabel(details.potion) }));
+    if (details.effects.length > 0)
+        lines.push(
+            t("inventory.details.effects", {
+                list: details.effects.map(potionEffectText).join(", ")
+            })
         );
     if (details.unbreakable) lines.push(t("inventory.details.unbreakable"));
     else if (details.damage !== null)
@@ -432,7 +465,15 @@ function describe(t: GameText<"minecraft">, details: ItemDetails): string[] {
  * enchantments: a panel that grew with what it held moved the whole dialog
  * every time the pointer crossed a slot. What does not fit scrolls inside it.
  */
-function StackDetails({ item, where }: { item: InventoryItem | null; where: string }) {
+function StackDetails({
+    item,
+    where,
+    enchanting
+}: {
+    item: InventoryItem | null;
+    where: string;
+    enchanting?: StackEnchanting;
+}) {
     const t = useGameText("minecraft");
     const shell =
         "flex h-24 min-w-0 items-start gap-2 overflow-hidden rounded-md border border-border bg-surface/40 px-3 py-2";
@@ -450,7 +491,7 @@ function StackDetails({ item, where }: { item: InventoryItem | null; where: stri
     return (
         <div className={shell}>
             <span className="relative size-8 shrink-0">
-                <ItemIcon id={item.id} className="size-full" />
+                <ItemIcon id={item.id} tag={item.data?.snbt} className="size-full" />
                 {enchanted && (
                     <span
                         aria-hidden
@@ -462,7 +503,7 @@ function StackDetails({ item, where }: { item: InventoryItem | null; where: stri
                 <span
                     className={cn(
                         "truncate font-medium",
-                        // A named or enchanted item's name is coloured in game.
+                        // A named or enchanted item's name is colored in game.
                         enchanted
                             ? "text-violet-500 dark:text-violet-300"
                             : details.name && "italic"
@@ -484,6 +525,38 @@ function StackDetails({ item, where }: { item: InventoryItem | null; where: stri
                     </ul>
                 )}
             </div>
+            {enchanting && <EnchantButton item={item} enchanting={enchanting} />}
         </div>
+    );
+}
+
+/** The way into a stack's enchantments, or why there is none for it. */
+function EnchantButton({ item, enchanting }: { item: InventoryItem; enchanting: StackEnchanting }) {
+    const t = useGameText("minecraft");
+    // A slot only a mod knows, or a stack whose data cannot be written back
+    // exactly, cannot be rewritten without losing something.
+    const why =
+        "blocked" in enchanting
+            ? enchanting.blocked
+            : replaceSlot(item.slot) === null || !isMovable(item)
+              ? t("enchant.cannotWrite")
+              : null;
+    const label = why ?? t("enchant.edit");
+    return (
+        <button
+            type="button"
+            aria-label={label}
+            title={label}
+            aria-disabled={why !== null}
+            onClick={() => why === null && "onOpen" in enchanting && enchanting.onOpen(item)}
+            className={cn(
+                "shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors",
+                why === null
+                    ? "hover:bg-surface hover:text-violet-500"
+                    : "cursor-not-allowed opacity-50"
+            )}
+        >
+            <Sparkles className="size-4" />
+        </button>
     );
 }

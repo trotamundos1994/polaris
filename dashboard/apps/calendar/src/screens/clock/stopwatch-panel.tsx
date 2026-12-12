@@ -14,9 +14,17 @@ import { useCalendarT } from "../i18n";
 import { useEffect, useState } from "react";
 import * as model from "../../lib/clock/model";
 import { mutate, type ClockRead } from "./store";
+import { StopwatchLanes } from "./stopwatch-lanes";
 import * as clockActions from "../../actions/clock";
-import { Button, cn, Skeleton, useToast } from "@polaris/ui";
+import {
+    Button,
+    cn,
+    Skeleton,
+    useToast,
+    shortcutPressed
+} from "@polaris/ui";
 import { Copy, Download, Flag, Pause, Play, RotateCcw } from "lucide-react";
+import { writeClipboardText } from "@polaris/ui/clipboard";
 
 type Change = "start" | "pause" | "reset" | "lap";
 
@@ -95,7 +103,7 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
-            if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+            if (event.repeat) return;
             if (
                 target?.closest(
                     "input, textarea, select, [contenteditable='true'], [role='dialog'], button, [role='menu']"
@@ -103,12 +111,16 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
             )
                 return;
             if (!watch) return;
-            const key = event.key.toLowerCase();
-            if (key === " ") {
+            // The shared table's `calendar.stopwatch.*`: Space, L and R by default.
+            if (shortcutPressed(event, "calendar.stopwatch.startStop")) {
                 event.preventDefault();
                 change(running ? "pause" : "start");
-            } else if (key === "l" && running) change("lap");
-            else if (key === "r" && !running && (watch.elapsedMs > 0 || laps.length > 0))
+            } else if (running && shortcutPressed(event, "calendar.stopwatch.lap")) change("lap");
+            else if (
+                !running &&
+                (watch.elapsedMs > 0 || laps.length > 0) &&
+                shortcutPressed(event, "calendar.stopwatch.reset")
+            )
                 change("reset");
         };
         window.addEventListener("keydown", onKey);
@@ -132,7 +144,7 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
             )
             .join("\n");
         try {
-            await navigator.clipboard.writeText(text);
+            await writeClipboardText(text);
             toast.show({ key: "calendar-time", title: t("time.stopwatch.copied") });
         } catch {
             failed(t("time.stopwatch.copyFailed"));
@@ -247,19 +259,19 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
                         <table className="w-full text-[0.8125rem] tabular-nums">
                             <thead>
                                 <tr className="border-b border-border">
-                                    <th className="px-3 py-2 text-left">{headers[0]}</th>
-                                    <th className="px-3 py-2 text-right">{headers[1]}</th>
-                                    <th className="px-3 py-2 text-right">{headers[2]}</th>
+                                    <th className="px-3 py-2 text-start">{headers[0]}</th>
+                                    <th className="px-3 py-2 text-end">{headers[1]}</th>
+                                    <th className="px-3 py-2 text-end">{headers[2]}</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 {running ? (
                                     <tr className="border-b border-border text-muted-foreground">
                                         <td className="px-3 py-1.5">{laps.length + 1}</td>
-                                        <td className="px-3 py-1.5 text-right">
+                                        <td className="px-3 py-1.5 text-end">
                                             {model.formatClockMs(current, { hundredths: true })}
                                         </td>
-                                        <td className="px-3 py-1.5 text-right">
+                                        <td className="px-3 py-1.5 text-end">
                                             {model.formatClockMs(reading, { hundredths: true })}
                                         </td>
                                     </tr>
@@ -279,7 +291,7 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
                                             <td className="px-3 py-1.5">{index + 1}</td>
                                             <td
                                                 className={cn(
-                                                    "px-3 py-1.5 text-right",
+                                                    "px-3 py-1.5 text-end",
                                                     split === fastest &&
                                                         "font-medium text-success-ink",
                                                     split === slowest && "font-medium text-danger"
@@ -294,7 +306,7 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
                                             >
                                                 {model.formatClockMs(split, { hundredths: true })}
                                             </td>
-                                            <td className="px-3 py-1.5 text-right">
+                                            <td className="px-3 py-1.5 text-end">
                                                 {model.formatClockMs(total, { hundredths: true })}
                                             </td>
                                         </tr>
@@ -304,6 +316,7 @@ export function StopwatchPanel({ clock }: { clock: ClockRead }) {
                     </div>
                 </div>
             ) : null}
+            <StopwatchLanes clock={clock} />
         </section>
     );
 }

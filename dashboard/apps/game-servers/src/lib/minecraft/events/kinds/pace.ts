@@ -108,7 +108,7 @@ export async function inTrips<R>(
     send: (trip: string[]) => Promise<R>
 ): Promise<R[]> {
     const out: R[] = [];
-    for (let from = 0; from < lines.length; ) {
+    for (let from = 0; from < lines.length;) {
         const trip = pacing.take(lines.slice(from), fillVolume);
         out.push(await pacing.timed(() => send(trip)));
         from += trip.length;
@@ -122,7 +122,7 @@ const ONE_FILL = 32_768;
 /**
  * Blocks placed in one trip: one whole fill's worth to start with, two at most,
  * an eighth of one on a server that is struggling. Placing is the heavy part -
- * light and neighbours updated for every block - so it is held to the size the
+ * light and neighbors updated for every block - so it is held to the size the
  * game itself takes in one command.
  */
 export function buildPacer(): Pacer {
@@ -140,15 +140,16 @@ export function teardownPacer(): Pacer {
 }
 
 /**
- * How much one trip of `coalescing` asks: the commands go into the trip's own
- * shell script, kept to the size a batch of lines is (`service.BATCH_MAX`).
- * What comes back is cut at 16 KiB (`say-each`); answers past the cut are
- * asked again together in the next trip, so a trip's worth of big bags costs
- * another trip, not one each.
+ * How much one trip of `coalescing` asks: the commands go into the console
+ * tool's input, one a line, kept to what one batch of `service.sayEach` takes
+ * once encoded (`service.BATCH_MAX`, base64 of these bytes), so a trip is one
+ * connection. What comes back is cut at 16 KiB (`say-each`); answers past the
+ * cut are asked again together in the next trip, so a trip's worth of big bags
+ * costs another trip, not one each.
  */
-const SCRIPT_PER_TRIP = 12_000;
-/** What `sayEachScript` adds around each command. */
-const SCRIPT_PER_COMMAND = 60;
+const SCRIPT_PER_TRIP = 8_000;
+/** The newline that ends each command's line. */
+const SCRIPT_PER_COMMAND = 1;
 
 /** How many turns of the promise queue a trip waits to gather questions. */
 const GATHER_HOPS = 32;
@@ -306,34 +307,45 @@ function columnsOf(box: { x1: number; z1: number; x2: number; z2: number }): [nu
     return columns;
 }
 
-/** No more chunk columns than this are asked about at once. */
+/** No more chunk columns than this are asked about in one trip. */
 const COLUMNS_ASKED = 64;
 
+/** No more trips than this are spent asking: past it, the slow way is quicker. */
+const COLUMN_TRIPS = 16;
+
 /**
- * Whether every chunk under `box` is loaded now, asked in one trip: a fill of
- * one block of air over air in each column - which changes nothing and answers
- * "No blocks were filled" where the chunk is in, and "not loaded" where it is
- * not. False where it cannot be asked in one trip, so the caller takes the
- * slow, one-at-a-time way it always did.
+ * Whether every chunk under `box` is loaded now: a fill of one block of air
+ * over air in each column - which changes nothing and answers "No blocks were
+ * filled" where the chunk is in, and "not loaded" where it is not - asked
+ * `COLUMNS_ASKED` columns a trip. A downhill race's road spans a hundred
+ * columns; asked only when it fit one trip, its fifteen hundred boxes were
+ * taken out one round trip each. False at the first column not in, or where it
+ * cannot be asked at all, so the caller takes the slow, one-at-a-time way it
+ * always did.
  */
 export async function allLoaded(
     server: ServerContainer,
     box: { x1: number; y1: number; z1: number; x2: number; z2: number }
 ): Promise<boolean> {
     const columns = columnsOf(box);
-    if (!server.sayEach || columns.length > COLUMNS_ASKED) return false;
+    const sayEach = server.sayEach;
+    if (!sayEach || columns.length > COLUMNS_ASKED * COLUMN_TRIPS) return false;
     const y = box.y1;
-    const replies = await server
-        .sayEach(
-            columns.map(([x, z]) => [
-                `execute in minecraft:overworld run fill ${x} ${y} ${z} ${x} ${y} ${z} minecraft:air replace minecraft:air`
-            ])
+    for (let from = 0; from < columns.length; from += COLUMNS_ASKED) {
+        const replies = await sayEach(
+            columns
+                .slice(from, from + COLUMNS_ASKED)
+                .map(([x, z]) => [
+                    `execute in minecraft:overworld run fill ${x} ${y} ${z} ${x} ${y} ${z} minecraft:air replace minecraft:air`
+                ])
+        ).catch(() => null);
+        if (
+            replies === null ||
+            !replies.every((reply) => reply !== null && stage.fillCount(reply) !== null)
         )
-        .catch(() => null);
-    return (
-        replies !== null &&
-        replies.every((reply) => reply !== null && stage.fillCount(reply) !== null)
-    );
+            return false;
+    }
+    return true;
 }
 
 /**

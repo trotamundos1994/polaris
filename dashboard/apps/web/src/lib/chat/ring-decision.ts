@@ -105,6 +105,21 @@ export function leavesMissedCall(input: {
     return input.channelId !== input.inChannelId;
 }
 
+/**
+ * Whether a frame answers a missed call from the conversation it is about.
+ *
+ * Two things do. The reader acting in a call there - starting one, which is
+ * calling back, or taking a seat in one - on any of their devices: each frame
+ * names who moved, so a desk that missed a call hears about the phone that
+ * returned it. And a later call ringing there: it is the newer word from the
+ * same people, and if it is missed too it leaves a card of its own.
+ */
+export function answersMissedCall(frame: CallFrameFacts, viewerId: string): boolean {
+    if (frame.state === "ringing") return true;
+    if (frame.state === "ended" || frame.count === 0) return false;
+    return frame.userId !== "" && frame.userId === viewerId;
+}
+
 export function ringDecision(frame: CallFrameFacts, viewerId: string): RingDecision {
     if (frame.state === "ringing") {
         // Your own call. The frame is addressed to the conversation, and the
@@ -117,4 +132,24 @@ export function ringDecision(frame: CallFrameFacts, viewerId: string): RingDecis
     // it". It must never match a viewer.
     if (frame.userId !== "" && frame.userId === viewerId) return "settle";
     return "ignore";
+}
+
+/**
+ * Which calls a ringing telephone stops after asking the server where this
+ * account stands: the one it is sitting in on another device, and every ringing
+ * call it declined on another device - the frame saying so is easily missed by
+ * a device whose connection was down when it went out.
+ */
+export function ringsToStop(
+    state: {
+        readonly call: { readonly meetingId: string } | null;
+        readonly declined: readonly string[];
+    },
+    ringing: readonly { readonly meetingId: string }[]
+): string[] {
+    const stop = new Set<string>();
+    if (state.call) stop.add(state.call.meetingId);
+    const declined = new Set(state.declined);
+    for (const entry of ringing) if (declined.has(entry.meetingId)) stop.add(entry.meetingId);
+    return [...stop];
 }

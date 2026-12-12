@@ -14,9 +14,18 @@
  */
 
 import { prisma } from "@polaris/db";
+import { tiktokVideoOf } from "./tiktok-page";
 import { embedFor, isShareLink, landingOf, oembedFor } from "./embeds";
 import * as core from "@polaris/core";
-import { follow, readAtMost, readCapped, safeUrl, whereLeads } from "@/lib/safe-fetch";
+import { follow, IMAGE_ACCEPT, readAtMost, readCapped, safeUrl, whereLeads } from "@/lib/safe-fetch";
+import {
+    readSteamAnswer,
+    steamAppOf,
+    steamDetailsUrl,
+    storedSteamDetails,
+    STEAM_FRESH_MS,
+    type SteamDetails
+} from "./steam";
 
 /**
  * How much of a page is read before deciding.
@@ -66,12 +75,15 @@ export interface LinkPreviewView {
      *  and reads as one - "YouTube / BaityLive" over the title. */
     readonly author: string;
     readonly siteName: string;
-    /** The colour the site says it is, as `#rrggbb`, or null when it does not
+    /** The color the site says it is, as `#rrggbb`, or null when it does not
      *  say or says something unusable. */
     readonly accent: string | null;
     /** Whether there is a picture to ask Polaris for. The address itself never
      *  leaves the server. */
     readonly hasImage: boolean;
+    /** What a Steam store link adds to the card - the price, the release, the
+     *  systems - or null for every other link. */
+    readonly steam: SteamDetails | null;
 }
 
 /**
@@ -112,7 +124,8 @@ export async function knownPreviews(urls: readonly string[]): Promise<Map<string
             siteName: true,
             imageUrl: true,
             fetchedAt: true,
-            description: true
+            description: true,
+            details: true
         }
     });
     const now = Date.now();
@@ -132,7 +145,8 @@ export async function knownPreviews(urls: readonly string[]): Promise<Map<string
                           accent: row.accent,
                           siteName: row.siteName,
                           hasImage: row.imageUrl !== null,
-                          description: row.description
+                          description: row.description,
+                          steam: steamAppOf(row.url) ? storedSteamDetails(row.details) : null
                       }
                     : null
             }
@@ -148,18 +162,43 @@ export async function knownPreviews(urls: readonly string[]): Promise<Map<string
  * Every failure is recorded rather than thrown, so a dead link is asked about
  * once an hour instead of on every render.
  */
-export async function unfurl(
+export function unfurl(
     address: string,
     /** Look now, however recently it was looked at - for a card whose picture
      *  has stopped answering. The caller bounds how often. */
     options: { force?: boolean } = {}
 ): Promise<void> {
     const url = safeUrl(address);
-    if (!url) return;
+    if (!url) return Promise.resolve();
+    return joinLook(url.href, options.force === true, () => look(url, options));
+}
+
+/**
+ * The looks running in this process, by address and by whether they were
+ * forced.
+ *
+ * A link is looked at twice the moment it is sent: by the warm-up the send
+ * starts, and by the reader's own screen asking for the card a second later.
+ * Each read the whole page and asked the site's oEmbed on its own, so the card
+ * waited on the slower of two identical fetches racing for the same site. The
+ * second asker now waits on the first one's answer instead.
+ */
+const looking = new Map<string, Promise<void>>();
+
+export function joinLook(key: string, force: boolean, run: () => Promise<void>): Promise<void> {
+    const slot = `${force ? "force" : "plain"}:${key}`;
+    const running = looking.get(slot) ?? (force ? undefined : looking.get(`force:${key}`));
+    if (running) return running;
+    const started = run().finally(() => looking.delete(slot));
+    looking.set(slot, started);
+    return started;
+}
+
+async function look(url: URL, options: { force?: boolean }): Promise<void> {
 
     const existing = await prisma.linkPreview.findUnique({
         where: { url: url.href },
-        select: { ok: true, url: true, target: true, fetchedAt: true }
+        select: { ok: true, url: true, target: true, imageUrl: true, fetchedAt: true }
     });
     const age = existing ? Date.now() - existing.fetchedAt.getTime() : Infinity;
     if (existing && !options.force && age < trustedFor(existing)) return;
@@ -171,9 +210,17 @@ export async function unfurl(
     // asked about again in an hour like any other.
     const share = isShareLink(url.href);
     const target = share ? await landing(url) : null;
-    const found = share && !target ? null : await describe(target ? new URL(target) : url);
+    const steamApp = steamAppOf(url.href);
+    const found = steamApp
+        ? await describeSteam(steamApp)
+        : share && !target
+          ? null
+          : await describe(target ? new URL(target) : url);
     const data = {
         target,
+        // Only a Steam card has any, kept as JSON text and read back through
+        // a schema - see `storedSteamDetails`.
+        details: found?.details ? JSON.stringify(found.details) : null,
         title: found?.title ?? "",
         author: found?.author ?? "",
         accent: found?.accent ?? null,
@@ -247,7 +294,7 @@ async function fetchPicture(
 ): Promise<{ bytes: Uint8Array; contentType: string } | null> {
     const url = safeUrl(address);
     if (!url) return null;
-    const response = await follow(url, "image/*");
+    const response = await follow(url, IMAGE_ACCEPT);
     const contentType = (response?.headers.get("content-type") ?? "").split(";")[0]!.trim();
     const bytes =
         response?.ok && contentType.startsWith("image/")
@@ -303,8 +350,21 @@ async function lookAgainSoon(previewId: string): Promise<void> {
  * of staying a card until its week is up. Bounded either way: one look an hour
  * at most, never one per render.
  */
-function trustedFor(row: { ok: boolean; url: string; target: string | null }): number {
+function trustedFor(row: {
+    ok: boolean;
+    url: string;
+    target: string | null;
+    imageUrl: string | null;
+}): number {
     if (!row.ok || (row.target === null && isShareLink(row.url))) return RETRY_MS;
+    // A TikTok with no cover was looked at while TikTok's oEmbed had stopped
+    // naming one, before the page was read for it - look again within the hour
+    // rather than leaving it without a picture for the rest of its week.
+    if (row.imageUrl === null && embedFor(row.target ?? row.url)?.provider === "TikTok") {
+        return RETRY_MS;
+    }
+    // A price is only as good as the last sale it saw.
+    if (steamAppOf(row.url)) return STEAM_FRESH_MS;
     return FRESH_MS;
 }
 
@@ -331,6 +391,50 @@ interface Described {
      *  `<title>` tag and the hostname - rather than what it declares about the
      *  thing (`og:title`, `og:site_name`). */
     guessed?: { title: boolean; siteName: boolean };
+    /** What a Steam store link adds - see `describeSteam`. */
+    details?: SteamDetails;
+}
+
+/**
+ * A Steam store link, asked of Steam's storefront rather than of the page - see
+ * `steam.ts` for why. Priced in the country that matches the instance's
+ * currency and written in its language, read from the operator's display
+ * defaults; an instance that never chose is EUR and English.
+ */
+async function describeSteam(appId: string): Promise<Described | null> {
+    const { currency, language } = await instanceDisplay();
+    const asked = safeUrl(steamDetailsUrl(appId, currency, language));
+    if (!asked) return null;
+    const payload = await readJson(asked, "application/json");
+    const found = readSteamAnswer(appId, payload);
+    if (!found) return null;
+    return {
+        title: found.title,
+        author: found.author,
+        accent: null,
+        siteName: "Steam",
+        imageUrl: found.imageUrl,
+        description: found.description,
+        details: found.details
+    };
+}
+
+/** The instance's currency and language, or the defaults when it has none or
+ *  they cannot be read - a card in euros is better than no card. */
+async function instanceDisplay(): Promise<{ currency: string; language: string }> {
+    try {
+        const { getSetting } = await import("@/lib/setting-store");
+        const chosen = core.parseDisplayPreferences(await getSetting("display.defaults"));
+        return {
+            currency: chosen.currency ?? core.DISPLAY_DEFAULTS.currency,
+            language: chosen.language ?? core.DISPLAY_DEFAULTS.language
+        };
+    } catch {
+        return {
+            currency: core.DISPLAY_DEFAULTS.currency,
+            language: core.DISPLAY_DEFAULTS.language
+        };
+    }
 }
 
 /**
@@ -449,6 +553,21 @@ async function describePage(url: URL): Promise<Described | null> {
     if (!bytes) return null;
     const html = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 
+    // TikTok hands a fetch a page with no `og:` tags and an oEmbed with no
+    // caption, account or cover; all three are in the page's own JSON.
+    const video = /(^|\.)tiktok\.com$/i.test(url.hostname) ? tiktokVideoOf(html) : null;
+    if (video) {
+        return {
+            title: video.caption.slice(0, 200),
+            author: video.author.slice(0, 100),
+            accent: await accentOf(html, url),
+            siteName: "TikTok",
+            guessed: { title: false, siteName: false },
+            imageUrl: video.cover ? absolute(video.cover, url) : null,
+            description: ""
+        };
+    }
+
     const image = meta(html, "og:image") ?? meta(html, "twitter:image");
     const ogTitle = meta(html, "og:title");
     const ogSiteName = meta(html, "og:site_name");
@@ -469,7 +588,7 @@ async function describePage(url: URL): Promise<Described | null> {
 }
 
 /**
- * The colour a site says it is.
+ * The color a site says it is.
  *
  * The web app manifest first. `theme-color` in the page is the tint for the
  * browser's chrome around the page *as it is drawn now* - YouTube's says white,
@@ -478,7 +597,7 @@ async function describePage(url: URL): Promise<Described | null> {
  * fallback for the many sites that publish no manifest.
  *
  * Only `#rgb` and `#rrggbb` are taken. `rgba(255, 255, 255, .98)` and the named
- * colours are perfectly valid CSS and would go straight into a style attribute,
+ * colors are perfectly valid CSS and would go straight into a style attribute,
  * so the answer is narrowed to the one shape that cannot be anything else.
  */
 async function accentOf(html: string, url: URL): Promise<string | null> {
@@ -494,7 +613,7 @@ async function accentOf(html: string, url: URL): Promise<string | null> {
     return hexColour(meta(html, "theme-color"));
 }
 
-/** A colour written the one way it is allowed to be written here. */
+/** A color written the one way it is allowed to be written here. */
 function hexColour(value: unknown): string | null {
     if (typeof value !== "string") return null;
     const hex = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value.trim())?.[0];

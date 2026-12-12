@@ -17,16 +17,19 @@
 import * as plan from "./plan";
 import * as stored from "./state";
 import { readXray } from "../xray";
+import { disqualifiesFromEvent } from "../suspicion";
+import { moddedServer } from "../polaris-anticheat";
 import * as speech from "../speech";
 import { prisma } from "@polaris/db";
 import * as catalog from "./catalog";
 import * as replies from "./replies";
 import * as service from "../service";
+import { serverVersion } from "../server-version";
 import * as written from "./messages";
 import * as waves from "./kinds/waves";
 import * as commands from "./commands";
+import * as outsideBoosts from "./outside-boosts";
 import * as stage from "./kinds/stage";
-import * as entry from "./kinds/beam-entry";
 import * as playing from "../activity";
 import * as delivery from "../delivery";
 import * as trivia from "./trivia-bank";
@@ -39,11 +42,15 @@ import { readSchedule } from "../schedule";
 import * as parkour from "./kinds/parkour";
 import * as dropper from "./kinds/dropper";
 import * as boatRace from "./kinds/boat-race";
+import * as netherMaze from "./kinds/nether-maze";
+import * as acidRain from "./kinds/acid-rain";
+import * as elytraRace from "./kinds/elytra-race";
 import { withTimeout } from "@polaris/core";
 import * as gather from "./kinds/gathering";
 import * as hunt from "./kinds/treasure-hunt";
 import * as rareCatch from "./kinds/rare-catch";
 import * as meteors from "./kinds/meteor-shower";
+import * as infection from "./kinds/meteor-infection";
 import * as speechService from "../speech-service";
 import * as bossService from "./kinds/boss-service";
 import type { NameSpelling } from "./kinds/boss";
@@ -51,7 +58,11 @@ import type { GameKey } from "../../../../messages";
 import * as stageService from "./kinds/stage-service";
 import * as snowballPackService from "./kinds/snowball-pack-service";
 import * as arenaService from "./kinds/arena-service";
+import * as arenaGames from "./kinds/arena-games";
 import * as pace from "./kinds/pace";
+import * as arena from "./kinds/arena";
+import * as outsiders from "./kinds/outsiders";
+import * as inServer from "./in-server";
 import * as stashService from "./kinds/stash-service";
 import * as search from "./place-search";
 import * as hillService from "./kinds/hill-service";
@@ -60,12 +71,17 @@ import * as villageMessages from "./kinds/village-defense-messages";
 import * as bingo from "./kinds/bingo";
 import * as bingoMessages from "./kinds/bingo-messages";
 import * as fishing from "./kinds/boss-fishing";
+import * as impostor from "./kinds/impostor";
+import * as seek from "./kinds/hide-and-seek";
 import * as fishingMessages from "./kinds/boss-fishing-messages";
+import type * as decor from "./kinds/arena-decor";
+import { eventDecoration } from "../seasonal-service";
 import { editionOf, type ServerContainer } from "../service";
 import { gameMessage, gameMessageIn } from "../../game-message";
 import { holdSidebar, releaseSidebar } from "../live-display-service";
 import { containerFileSize, readContainerFile, readContainerRange } from "../../container-files";
 import { fresh } from "../../fresh";
+import * as ambience from "./season-ambience";
 
 type RefusalKey =
     GameKey<"minecraft"> extends infer K
@@ -225,7 +241,17 @@ const TICK_MS = 2_000;
  * potato moving read as a game that missed it. A tick still never overlaps the
  * one before (`kick`), so a slow server only slows it to its own pace.
  */
-const KIND_TICK_MS: Partial<Record<catalog.EventKind, number>> = { "hot-potato": 500 };
+const KIND_TICK_MS: Partial<Record<catalog.EventKind, number>> = {
+    "hot-potato": 500,
+    // A step onto the next row seen within the half second.
+    "glass-bridge": 500,
+    // A kill, a switch and a vote answered within the second.
+    impostor: 1_000,
+    // A pull is a click: the marker moves within the half second.
+    "tug-of-war": 500,
+    // A fall off the platform seen within the half second.
+    "knockback-brawl": 500
+};
 
 function tickMsOf(kind: catalog.EventKind): number {
     return KIND_TICK_MS[kind] ?? TICK_MS;
@@ -296,12 +322,15 @@ interface Loop {
     saving?: Promise<void>;
     /** The boss bar's clock, a second at a time, apart from the tick. */
     clock: ReturnType<typeof setInterval> | null;
-    /** Parkour and a team duel: the quick look, far oftener than the tick -
-     *  falls and checkpoints, or whoever was brought low. */
+    /** Parkour and an arena: the quick look, far oftener than the tick -
+     *  falls and checkpoints, or who touched a flag. */
     quick: ReturnType<typeof setInterval> | null;
     quickBusy: boolean;
     busy: boolean;
     run: stored.EventRun;
+    /** Brought in from the Events screen since the last look at the chat: read
+     *  there as having typed `join` (`forceJoin`). */
+    forcing: string[];
     link: { server: ServerContainer; close: () => Promise<void> } | null;
     ticks: number;
     lastSample: number;
@@ -339,6 +368,13 @@ interface Loop {
     placeFloor: number;
     /** The server's AFK minutes, as last read (`loopAfkMinutes`). */
     afkMinutes: { at: number; minutes: number } | null;
+    /** Whether this server grows a meteor's infection (sculk veins, 1.19 on),
+     *  once asked; and which meteor's turn it is to creep first. */
+    infects?: boolean;
+    infectTurn?: number;
+    /** Whether this server has a meteor's heart of ancient debris and its rim
+     *  of blackstone and basalt (1.16 on), once asked. */
+    rich?: boolean;
 }
 
 const loops = new Map<string, Loop>();
@@ -453,12 +489,31 @@ export interface EventsView {
         readonly cancelling: boolean;
         /** The scoreboard as it stands, best first. */
         readonly standings: readonly { name: string; score: number }[];
+        /** Whether players can be brought in from here now (`forceJoin`). */
+        readonly takesForced: boolean;
+        /** Who is in it already, for an event players join. */
+        readonly inEvent: readonly string[];
+        /** Who was brought in from here, by whom and when. */
+        readonly forced: readonly { name: string; byName: string; at: number }[];
+        /** Who is on the server, as the last look saw them: who can be brought in. */
+        readonly online: readonly string[];
     } | null;
     readonly history: readonly stored.EventHistoryEntry[];
     readonly pending: readonly stored.PendingReward[];
     /** Players' own things an event could not give back whole: kept in their
      *  barrels, shown until given back from here or dismissed. */
     readonly stashFailures: Awaited<ReturnType<typeof stashService.failedStashes>>;
+    /** Arenas taken down that still had blocks in their box after a few goes,
+     *  shown with where the box is until cleared or dismissed. */
+    readonly arenaRemains: readonly {
+        readonly id: string;
+        readonly kind: catalog.EventKind;
+        readonly box: stored.Box;
+        /** The blocks still in it at the last count; null when it could not be counted. */
+        readonly count: number | null;
+        /** Being taken down again by the sweep, at the operator's asking. */
+        readonly retrying: boolean;
+    }[];
     readonly nextRandomAt: number | null;
     readonly waiting: string | null;
     /** When the sweep last looked at the draw in this process, or null. */
@@ -591,12 +646,30 @@ export async function eventsView(installedAppId: string): Promise<EventsView> {
                   endsAt: run.endsAt,
                   trigger: run.trigger,
                   cancelling: run.cancelled,
-                  standings
+                  standings,
+                  takesForced: takesForced(run),
+                  inEvent: catalog.takesJoiners(run.preset) ? inEvent(run) : [],
+                  // The record is the screen's own, written to the state alone.
+                  forced: (state.run?.id === run.id ? state.run.forced : run.forced).map((one) => ({
+                      name: one.name,
+                      byName: one.byName,
+                      at: one.at
+                  })),
+                  online: seen ? [...seen.values()].map((one) => one.name) : []
               }
             : null,
         history: state.history,
         pending: stored.livePending(state.pending, Date.now()),
         stashFailures: await stashService.failedStashes(installedAppId).catch(() => []),
+        // Left for the operator, or one they asked to have taken down again
+        // that the sweep is still finishing (it keeps the count it had).
+        arenaRemains: state.arenaLeftovers.filter(arenaService.onPanel).map((one) => ({
+            id: one.id,
+            kind: one.kind,
+            box: one.arena!.box,
+            count: one.remains ?? null,
+            retrying: !arenaService.leftForOperator(one)
+        })),
         nextRandomAt: state.nextRandomAt,
         waiting: state.waiting,
         drawCheckedAt: drawChecks.get(installedAppId) ?? null,
@@ -719,7 +792,7 @@ export async function startEvent(input: {
                 active,
                 count: seen.size,
                 needed,
-                overworld: catalog.needsOverworld(preset) ? "yes" : "no"
+                overworld: catalog.countedWhere(preset)
             })
         );
     }
@@ -763,6 +836,21 @@ export async function startEvent(input: {
             );
         }
     }
+    // A kind that needs more of the game itself than its sort does.
+    const since = catalog.needsVersion(preset);
+    if (since) {
+        const recent = await withServerContainer(row.ownerId, input.installedAppId, (server) =>
+            serverAtLeast(server, since)
+        ).catch(() => null);
+        if (recent === false) {
+            throw new Error(
+                refused("needsVersion", {
+                    kind: gameMessage("minecraft", `events.kinds.${preset.kind}.label`),
+                    version: since.join(".")
+                })
+            );
+        }
+    }
     // SkyWars' loot is fought over: never beside what a player brought, which
     // only 1.17 and later put away first (`stash`).
     if (catalog.stashesFirst(preset)) {
@@ -792,6 +880,8 @@ export async function startEvent(input: {
         endsAt: now + countdown + catalog.runMinutes(preset) * 60_000,
         participants: [...seen.values()].map((one) => one.name),
         triviaSkip: preset.kind === "trivia" ? stored.readEventState(row.config).triviaSeen : [],
+        seekersBefore:
+            preset.kind === "hide-and-seek" ? stored.readEventState(row.config).lastSeekers : [],
         place: null,
         target: null,
         placeTries: 0,
@@ -813,6 +903,8 @@ export async function startEvent(input: {
         timeBefore: null,
         offMode: [],
         keptOut: [],
+        heldOut: [],
+        forced: [],
         chests: [],
         held: [],
         hidden: false,
@@ -844,19 +936,52 @@ export async function startEvent(input: {
         done: [],
         buildEndsAt: null,
         game: null,
+        season: null,
         boss: null,
         villager: null,
         bingo: null,
-        fish: null
+        fish: null,
+        ring: null,
+        killsByPack: false
     } satisfies stored.EventRun;
 
     const written = await updateEventState(input.installedAppId, (state) => {
         if (state.run) throw new Error(refused("anotherOn"));
-        return { ...state, run, waiting: null };
+        // Started from the screen or a schedule: the draw waits a whole gap
+        // after this one is due to end, as it does after one it drew itself.
+        const nextRandomAt =
+            input.trigger === "random"
+                ? state.nextRandomAt
+                : plan.rearmed(
+                      config.settings,
+                      state.nextRandomAt,
+                      run.endsAt,
+                      plan.nextGap(config.settings, Math.random)
+                  );
+        return { ...state, run, waiting: null, nextRandomAt };
     });
     if (!written) throw new Error(refused("noServer"));
     startLoop(row.ownerId, input.installedAppId, run, config.settings);
     return run;
+}
+
+/** The draw's settings as saved now, to re-arm it by when an event ends; null
+ *  when they cannot be read, and the draw is then left as it was. */
+async function drawSettings(installedAppId: string): Promise<catalog.EventSettings | null> {
+    const row = await readRow(installedAppId).catch(() => null);
+    return row ? settingsOf(row.config).settings : null;
+}
+
+/** At least the shortest gap between an event's end and the next drawn one,
+ *  whatever started it and however long it really took (`plan.rearmed`). */
+function afterAnEnd(
+    draw: catalog.EventSettings | null,
+    nextRandomAt: number | null,
+    endedAt: number
+): number | null {
+    return draw
+        ? plan.rearmed(draw, nextRandomAt, endedAt, draw.random.minGap * 60_000)
+        : nextRandomAt;
 }
 
 /** Call off the event on now. The loop takes it down on its next tick. */
@@ -902,6 +1027,100 @@ export async function startNow(ownerId: string, installedAppId: string): Promise
     }
 }
 
+/** Who is in an event players join, or on their way in: who typed `join`, and
+ *  on a stage, who is racing and has not left. */
+function inEvent(run: stored.EventRun): string[] {
+    if (!catalog.playsOnStage(run.preset)) return run.joined;
+    const stage = run.stage;
+    if (!stage) return [];
+    return [
+        ...stage.joined,
+        ...stage.racers.filter((one) => one.outAt === null).map((one) => one.name)
+    ];
+}
+
+/** Whether players can be brought into the event on now from the screen: one
+ *  players join, through its countdown - or, a race that lets latecomers in,
+ *  while it is on. */
+export function takesForced(run: stored.EventRun): boolean {
+    if (run.cancelled || run.finishing || !catalog.takesJoiners(run.preset)) return false;
+    return run.phase === "countdown" || catalog.joinsWhileOn(run.preset);
+}
+
+/**
+ * Bring players into the event on now as if each had typed `join` - everybody
+ * on the server not in it yet, or the ones named - read on the loop's next look
+ * at the chat, so the event treats them exactly as it treats a typed join (the
+ * countdown's list, a late racer let in, somebody still owed a trip back left
+ * out). Who brought whom is kept on the run. Answers who was brought, and which
+ * of the named are not on the server.
+ */
+export async function forceJoin(input: {
+    ownerId: string;
+    installedAppId: string;
+    everybody: boolean;
+    players: readonly string[];
+    by: string;
+    byName: string;
+}): Promise<{ brought: string[]; offline: string[] }> {
+    const row = await readRow(input.installedAppId);
+    if (!row) throw new Error(refused("noServer"));
+    const state = stored.readEventState(row.config);
+    const run = loops.get(input.installedAppId)?.run ?? state.run;
+    if (!run || !state.run || run.cancelled) throw new Error(refused("noneOn"));
+    if (!catalog.takesJoiners(run.preset)) throw new Error(refused("notJoinable"));
+    if (!takesForced(run)) throw new Error(refused("joinClosed"));
+    const seen = await playersNow(input.ownerId, input.installedAppId);
+    if (seen === null) throw new Error(refused("notRunning"));
+    const online = new Map([...seen.values()].map((one) => [one.name.toLowerCase(), one.name]));
+    const already = new Set(inEvent(run).map((name) => name.toLowerCase()));
+    const asked = input.everybody ? [...online.values()] : input.players;
+    const brought: string[] = [];
+    const offline: string[] = [];
+    for (const name of asked) {
+        const spelled = online.get(name.toLowerCase());
+        if (!spelled) offline.push(name);
+        else if (!already.has(spelled.toLowerCase()) && catalog.PLAYER_NAME.test(spelled)) {
+            already.add(spelled.toLowerCase());
+            brought.push(spelled);
+        }
+    }
+    if (brought.length === 0)
+        throw new Error(refused(offline.length > 0 ? "notOnServer" : "allIn"));
+    const at = Date.now();
+    const written = await updateEventState(input.installedAppId, (current) =>
+        current.run?.id === run.id
+            ? {
+                  ...current,
+                  run: {
+                      ...current.run,
+                      forced: [
+                          ...current.run.forced,
+                          ...brought.map((name) => ({
+                              name,
+                              by: input.by,
+                              byName: input.byName,
+                              at
+                          }))
+                      ]
+                  }
+              }
+            : current
+    );
+    if (written?.run?.id !== run.id) throw new Error(refused("noneOn"));
+    // Read by the loop's next look at the chat: started here if Polaris has
+    // not picked the run up again since a restart.
+    if (!loops.has(input.installedAppId))
+        startLoop(
+            input.ownerId,
+            input.installedAppId,
+            written.run,
+            settingsOf(row.config).settings
+        );
+    loops.get(input.installedAppId)?.forcing.push(...brought);
+    return { brought, offline };
+}
+
 /** Stop waiting to hand somebody a prize. */
 export async function forgetPending(installedAppId: string, pendingId: string): Promise<void> {
     await updateEventState(installedAppId, (state) => ({
@@ -936,6 +1155,64 @@ export async function dismissStash(installedAppId: string, id: string): Promise<
         return true;
     }).catch(() => false);
     if (!done) await stashService.dismissStash(null, installedAppId, id);
+}
+
+/**
+ * An arena left for the operator taken down and counted again now, as the
+ * sweep would: answers whether its box is empty at last. Nothing for one that
+ * is not left for them - the sweep has it.
+ */
+export async function retryArena(
+    installedAppId: string,
+    id: string
+): Promise<"cleared" | "left" | "later" | "offline"> {
+    const row = await readRow(installedAppId);
+    if (!row) throw new Error(refused("noServer"));
+    const state = stored.readEventState(row.config);
+    const left = state.arenaLeftovers.find((one) => one.id === id);
+    if (!left || !arenaService.leftForOperator(left)) return "cleared";
+    // One go: still holding blocks, it is left for the operator again at once.
+    // What it last counted stays with it, so the screen keeps showing it.
+    const reached = await settleArenaLeftovers(
+        row.ownerId,
+        installedAppId,
+        [{ ...left, checks: arenaService.CLEAR_CHECKS - 1, remains: left.remains ?? null }],
+        settingsOf(row.config).settings.language
+    );
+    if (!reached) return "offline";
+    const after = stored.readEventState((await readRow(installedAppId))?.config ?? {});
+    const now = after.arenaLeftovers.find((one) => one.id === id);
+    if (!now) return "cleared";
+    // Not counted yet - its chunks were still loading, or a trip failed - and
+    // held loaded for it: the sweep finishes it within the minute, and lets
+    // the chunks go if it is left for the operator again.
+    return arenaService.leftForOperator(now) ? "left" : "later";
+}
+
+/** Taken off the panel: the operator has dealt with what was left in its box.
+ *  One the sweep was still taking down again lets go of the chunks it held. */
+export async function dismissArena(installedAppId: string, id: string): Promise<void> {
+    const row = await readRow(installedAppId);
+    const held = stored
+        .readEventState(row?.config ?? {})
+        .arenaLeftovers.find(
+            (one) =>
+                one.id === id && arenaService.onPanel(one) && !arenaService.leftForOperator(one)
+        );
+    await updateEventState(installedAppId, (state) => ({
+        ...state,
+        arenaLeftovers: state.arenaLeftovers.filter(
+            (one) => one.id !== id || !arenaService.onPanel(one)
+        )
+    }));
+    if (!row || !held) return;
+    await withServerContainer(row.ownerId, installedAppId, async (server) => {
+        if (!server.running) return;
+        const spared = chunks.sparing(server, () => chunks.heldBefore(held));
+        await arenaService.letGo(spared, held);
+    }).catch((error: unknown) =>
+        console.warn("polaris: letting an arena's chunks go failed", installedAppId, String(error))
+    );
 }
 
 // ------------------------------------------------------------------ the loop
@@ -980,6 +1257,7 @@ function startLoop(
         quickBusy: false,
         busy: false,
         run,
+        forcing: [],
         link: null,
         ticks: 0,
         lastSample: 0,
@@ -1008,7 +1286,10 @@ function startLoop(
         run.preset.kind === "parkour" ||
         run.preset.kind === "dropper" ||
         run.preset.kind === "boat-race" ||
-        run.preset.kind === "team-duel" ||
+        run.preset.kind === "downhill-race" ||
+        run.preset.kind === "nether-maze" ||
+        run.preset.kind === "elytra-race" ||
+        run.preset.kind === "acid-rain" ||
         arenaService.quickens(run.preset)
     ) {
         loop.quick = setInterval(() => void quickLook(loop), QUICK_MS);
@@ -1061,6 +1342,8 @@ async function writeRun(installedAppId: string, loop: Loop): Promise<void> {
                   ...state,
                   run: {
                       ...run,
+                      // Written by the screen alone (`forceJoin`), never by the loop.
+                      forced: state.run.forced,
                       cancelled: state.run.cancelled || run.cancelled,
                       finishing: state.run.finishing || run.finishing
                   }
@@ -1089,6 +1372,9 @@ async function tick(installedAppId: string, loop: Loop): Promise<void> {
     }
     await hearPlayers(installedAppId, loop, server);
     if (run.cancelled) return finish(installedAppId, loop, server, "cancelled", "Called off");
+    await keepOutsidersOut(installedAppId, loop, server).catch((error: unknown) =>
+        console.warn("polaris: keeping outsiders out of an event failed", String(error))
+    );
 
     if (run.phase === "countdown") {
         await countdown(installedAppId, loop, server, now);
@@ -1096,6 +1382,111 @@ async function tick(installedAppId: string, loop: Loop): Promise<void> {
         if (loop.run.phase !== "running" || loop.finishing || loop.run.cancelled) return;
     }
     return running(installedAppId, loop, server, Date.now());
+}
+
+/** Everybody an event takes part with, by name in lower case: whoever joined
+ *  and was not kept out, or was taken in and not yet sent back. Never held,
+ *  never moved out. */
+function insidersOf(run: stored.EventRun): Set<string> {
+    const keptOut = new Set((run.keptOut ?? []).map((one) => one.name.toLowerCase()));
+    return new Set([
+        ...[...run.joined, ...(run.stage?.joined ?? [])]
+            .map((name) => name.toLowerCase())
+            .filter((name) => !keptOut.has(name)),
+        ...run.entrants.filter((one) => one.away).map((one) => one.name.toLowerCase()),
+        ...(run.stage?.saved ?? []).map((one) => one.name.toLowerCase())
+    ]);
+}
+
+/**
+ * Whoever is not in the event kept from changing it (`kinds/outsiders`): held
+ * in adventure mode near its space, moved out of it, let go further off. Each
+ * tick, before the kind's own: somebody who has just joined has their own mode
+ * back before the event reads it to take them in. What changes is written
+ * down before it is sent, so a restart never loses the mode to give back.
+ */
+async function keepOutsidersOut(
+    installedAppId: string,
+    loop: Loop,
+    server: ServerContainer
+): Promise<void> {
+    const run = loop.run;
+    const volume = outsiders.guardedVolume(
+        catalog.playsInArena(run.preset) ? (run.arena?.box ?? null) : null,
+        run.stage
+    );
+    const held = run.heldOut ?? [];
+    await guardSpace(server, run.id, volume);
+    if (!volume && !held.some((one) => one.holding)) return;
+    const near = volume ? commands.readWhere(await server.say([outsiders.nearRead(volume)])) : [];
+    const out = outsiders.outsidersOf(near, insidersOf(run));
+    const unread = outsiders.toRead(out, held);
+    const modes =
+        unread.length > 0
+            ? arena.readGamemodes(await server.say([arena.READ_GAMEMODES]))
+            : new Map<string, (typeof stored.GAMEMODES)[number]>();
+    const result = outsiders.step({
+        volume,
+        outsiders: out,
+        modes,
+        held,
+        notes: {
+            held: messages.tag(loop.language) + messages.outsiderHeld(loop.language),
+            movedOut: messages.tag(loop.language) + messages.outsiderMovedOut(loop.language)
+        }
+    });
+    if (result.changed) {
+        loop.run = { ...loop.run, heldOut: result.held };
+        await persist(installedAppId, loop);
+    }
+    if (result.lines.length > 0) await server.sayAll(result.lines);
+}
+
+/** When each run's space was last handed to the plugin or mod, and as what. */
+const guarded = new Map<string, { at: number; line: string }>();
+
+/**
+ * The run's space handed to the Polaris plugin or mod (`polaris guard`), which
+ * refuses what the tick cannot: a blow, an arrow, an explosion, a piston, a
+ * fluid from outside. Again as soon as it changes and every half minute, so a
+ * server restarted in between has it back; it lets itself go after ten minutes
+ * without, so one whose clear never came cannot stay.
+ */
+async function guardSpace(
+    server: ServerContainer,
+    runId: string,
+    volume: stage.Volume | null
+): Promise<void> {
+    if (!volume || !(await inServer.capabilities(server)).has("guard")) return;
+    const line = inServer.guardSet(inServer.guardKey(runId), volume);
+    const last = guarded.get(runId);
+    const now = Date.now();
+    if (last && last.line === line && now - last.at < inServer.GUARD_EVERY_MS) return;
+    await server.say([line]);
+    if (guarded.size >= 256) guarded.delete(guarded.keys().next().value!);
+    guarded.set(runId, { at: now, line });
+}
+
+/** When each run last took outside boosts off its players (`outside-boosts`). */
+const stripped = new Map<string, number>();
+
+/** Whether a run is due another pass, noting it when it is. */
+function stripDue(runId: string, now: number): boolean {
+    const last = stripped.get(runId);
+    if (last !== undefined && now - last < TICK_MS) return false;
+    if (!stripped.has(runId) && stripped.size >= 256)
+        stripped.delete(stripped.keys().next().value!);
+    stripped.set(runId, now);
+    return true;
+}
+
+/** The run's space let go (`guardSpace`). */
+async function unguardSpace(server: ServerContainer, runId: string): Promise<void> {
+    guarded.delete(runId);
+    // Over with it, the players go back to their beacons.
+    if (stripped.delete(runId)) await server.say([outsideBoosts.RELEASE_LINE]).catch(() => "");
+    if ((await inServer.capabilities(server)).has("guard"))
+        await server.say([inServer.guardClear(inServer.guardKey(runId))]).catch(() => "");
 }
 
 /** One tick of a run that has begun. */
@@ -1260,24 +1651,15 @@ async function countdown(
  */
 /**
  * The quick look - parkour's falls and checkpoints (`stageService.quickLines`),
- * a duel's low players shielded (`duel.shieldLow`): one batch, nothing read,
- * never two at once, and nothing while the tick has no connection open.
+ * an arena's own (`arenaService.quickLines`): one batch, nothing read, never
+ * two at once, and nothing while the tick has no connection open.
  */
 async function quickLook(loop: Loop): Promise<void> {
     const server = loop.link?.server;
     if (!server || loop.finishing || loop.quickBusy || loop.run.phase !== "running") return;
-    const lines =
-        loop.run.preset.kind === "team-duel"
-            ? loop.run.readyAt === null
-                ? []
-                : [
-                      duel.shieldLow(
-                          (loop.run.preset.options as catalog.EventOptions<"team-duel">).downHearts
-                      )
-                  ]
-            : catalog.playsInArena(loop.run.preset)
-              ? arenaService.quickLines(loop.run)
-              : stageService.quickLines(loop);
+    const lines = catalog.playsInArena(loop.run.preset)
+        ? arenaService.quickLines(loop.run)
+        : stageService.quickLines(loop);
     if (lines.length === 0) return;
     loop.quickBusy = true;
     try {
@@ -1295,6 +1677,7 @@ async function showClock(installedAppId: string, loop: Loop): Promise<void> {
     const { preset } = loop.run;
     const now = Date.now();
     const lines: string[] = [];
+    const sky = loop.run.phase === "running" ? stageService.acidClockLines(loop, now) : null;
     // The countdown over and the next tick not yet round to begin it: the
     // event's own time is already running, and is what the bar shows, rather
     // than the countdown's last second standing still until then.
@@ -1321,6 +1704,9 @@ async function showClock(installedAppId: string, loop: Loop): Promise<void> {
         lines.push(
             ...commands.barUpdate(messages.arenaGettingReady(preset.name, loop.language), 1, 1)
         );
+    } else if (sky) {
+        // An acid rain's sky once it has started: what it is doing and for how long.
+        lines.push(...sky);
     } else if (preset.kind === "gathering" && loop.run.roundEndsAt !== null) {
         // The round's own clock, and which round it is.
         const options = preset.options as catalog.EventOptions<"gathering">;
@@ -1360,7 +1746,29 @@ async function showClock(installedAppId: string, loop: Loop): Promise<void> {
         const left = (loop.run.endsAt - now) / 1000;
         if (left <= 0) return;
         const total = (loop.run.endsAt - loop.run.startsAt) / 1000;
-        lines.push(...commands.barUpdate(messages.barName(preset.name, left), left, total));
+        // An arena game that keeps its own bar says what it says; a meteor
+        // shower says how many are there to mine, and how many are still to
+        // fall.
+        const own =
+            loop.run.phase === "running"
+                ? arenaGames.gameOf(preset.kind)?.barName?.(loop.run, now, loop.language)
+                : undefined;
+        const name =
+            own ??
+            (preset.kind === "meteor-shower"
+                ? messages.meteorBar(
+                      preset.name,
+                      loop.run.meteors.filter((meteor) => meteor.blocks.length > 0).length,
+                      Math.max(
+                          0,
+                          (preset.options as catalog.EventOptions<"meteor-shower">).meteors -
+                              loop.run.landings
+                      ),
+                      left,
+                      loop.language
+                  )
+                : messages.barName(preset.name, left));
+        lines.push(...commands.barUpdate(name, left, total));
     }
     if (lines.length > 0) await server.sayAll(lines).catch(() => undefined);
 }
@@ -1578,9 +1986,10 @@ async function begin(
         );
     }
     if (preset.kind === "meteor-shower") {
-        lines.push(
-            ...meteors.meteorSetup((preset.options as catalog.EventOptions<"meteor-shower">).ores)
-        );
+        const ores = (preset.options as catalog.EventOptions<"meteor-shower">).ores;
+        // Its heart counted only where the server has it (`meteors.heartOf`).
+        loop.rich ??= await serverAtLeast(server, meteors.RICH_SINCE).catch(() => false);
+        lines.push(...meteors.meteorSetup(ores, meteors.heartOf(ores, loop.rich)));
     }
     if (catalog.playsInArena(preset)) lines.push(...arenaService.beginLines(preset, loop.home));
     const needs = catalog.worldNeeds(preset);
@@ -1674,7 +2083,14 @@ async function play(
     const { preset } = loop.run;
     const left = (loop.run.endsAt - now) / 1000;
     const lines: string[] = [];
+    /** The run as the tick found it: what the season's ambience is told from. */
+    const before = loop.run;
 
+    // A beacon's effects taken off whoever is playing (`outside-boosts`), at
+    // most every two seconds however fast the kind ticks.
+    if (outsideBoosts.strips(preset.kind) && stripDue(loop.run.id, now)) {
+        lines.push(...outsideBoosts.stripLines(insidersOf(loop.run)));
+    }
     // The boss bar's clock is `showClock`'s, a second at a time; the boss's
     // shows its health and a horde defense's the wave.
     // Every other tick: the game adds the statistics up faster than anybody
@@ -1767,6 +2183,10 @@ async function play(
         case "tnt-run":
         case "dropper":
         case "boat-race":
+        case "downhill-race":
+        case "nether-maze":
+        case "acid-rain":
+        case "elytra-race":
             decided = await stageService.stageTick(
                 loop,
                 server,
@@ -1781,6 +2201,11 @@ async function play(
         case "hide-and-seek":
         case "hot-potato":
         case "sky-wars":
+        case "pillars":
+        case "impostor":
+        case "glass-bridge":
+        case "tug-of-war":
+        case "knockback-brawl":
             decided = await arenaService.arenaTick(
                 kindContext(installedAppId, loop, server, now),
                 lines
@@ -1789,6 +2214,7 @@ async function play(
         default:
             break;
     }
+    lines.push(...ambience.tickLines(before, loop.run, now, tickMsOf(preset.kind), loop.language));
     if (lines.length > 0) await server.sayAll(lines);
     return decided;
 }
@@ -1953,90 +2379,6 @@ async function footprintTop(
             `execute in minecraft:overworld run forceload remove ${area}`,
             commands.forceload(center.x, center.z)
         ]);
-    }
-}
-
-/**
- * Where the beam up to something in the sky stands (`beam-entry.ts`), looked
- * for ring by ring outward from where the players are: every column of a ring
- * read at once (`entryColumnsRead`) - the same reading a place's ground is
- * judged by (`judgeAtOnce`). The best spots of a ring are read again block by
- * block across the entry, and checked for a walk there from the players,
- * before the next ring is read.
- *
- * Nothing is loaded for it: the players' own chunks are, and with nobody in
- * the Overworld the arena's column is held. A column not loaded is not known,
- * and nothing is put next to it.
- */
-async function findEntry(
-    loop: Loop,
-    server: ServerContainer,
-    near: { x: number; z: number }
-): Promise<stored.Point | "none" | "unknown"> {
-    // Too old for the heightmap the markers come down by (before 1.19.4).
-    if (!(await serverAtLeast(server, [1, 19, 4]))) return "none";
-    const players = commands.readWhere(await server.say([commands.IN_OVERWORLD]));
-    const center = hunt.centerOf(players) ?? near;
-    let read = false;
-    for (const ring of entry.ENTRY_RINGS) {
-        const judged = await entryColumnsRead(loop, server, entry.entryColumns(center, ring));
-        if (judged === "unread") continue;
-        read = true;
-        // Builds cannot be told from the world's ground here: nowhere is safe.
-        if (judged === "unknowable") return "none";
-        const ranked = entry.rankEntries(center, judged, ring.step);
-        for (const spot of ranked.slice(0, entry.WALK_CHECKS)) {
-            const close = await entryColumnsRead(loop, server, entry.entryBox(spot.point));
-            if (typeof close === "string" || !entry.entryHolds(spot.point, close)) continue;
-            if (await canWalk(server, center, spot.point)) return spot.point;
-        }
-    }
-    return read ? "none" : "unknown";
-}
-
-/**
- * Columns read at once for the beam (`beam-entry.EntryColumn`): a marker on
- * the ground of each, then which of them stand on something somebody built,
- * on water or lava, or on a tree. `unread` when no marker came down at all,
- * `unknowable` when the server would not say what is built.
- */
-async function entryColumnsRead(
-    loop: Loop,
-    server: ServerContainer,
-    columns: readonly { x: number; z: number }[]
-): Promise<entry.EntryColumn[] | "unread" | "unknowable"> {
-    const key = (one: { x: number; z: number }) => `${one.x},${one.z}`;
-    try {
-        await server.sayAll(commands.sampleLines(columns));
-        const down = commands.samplesIn(await server.say([commands.READ_SAMPLES]));
-        if (down.length === 0) return "unread";
-        const built = await builtAtOnce(loop, server);
-        if (built === null) return "unknowable";
-        const of = async (lines: readonly string[]) => {
-            const found = new Set<string>();
-            for (const line of lines)
-                for (const one of commands.samplesIn(await server.say([line]))) found.add(key(one));
-            return found;
-        };
-        const wet =
-            built.size > 0
-                ? await of([commands.SAMPLES_ON_WATER, commands.SAMPLES_ON_LAVA])
-                : new Set<string>();
-        const trees = built.size > 0 ? await of(commands.SAMPLES_ON_TREES) : new Set<string>();
-        const at = new Map(down.map((one) => [key(one), one]));
-        return columns.map((column): entry.EntryColumn => {
-            const id = key(column);
-            const kind = !built.has(id)
-                ? "ground"
-                : wet.has(id)
-                  ? "wet"
-                  : trees.has(id)
-                    ? "tree"
-                    : "built";
-            return { x: column.x, z: column.z, y: at.get(id)?.y ?? null, kind };
-        });
-    } finally {
-        await server.sayAll([commands.CLEAR_SAMPLES]);
     }
 }
 
@@ -2430,13 +2772,13 @@ function kindContext(
                 }
             );
         },
-        findEntry: (near) => findEntry(loop, server, near),
         giveUpPlace: (point, why) =>
             retryPlace(installedAppId, loop, server, point, nearHomeLast, why),
         chat: () => chatSince(loop, server),
         atLeast: (wanted) => serverAtLeast(server, wanted),
         stashOwner: { installedAppId, runId: loop.run.id, event: loop.run.preset.name },
         tickSeconds: tickMsOf(loop.run.preset.kind) / 1000,
+        dressing: () => dressingFor(installedAppId, server),
         owed: async () => {
             const row = await readRow(installedAppId);
             return row ? stored.owedNames(stored.readEventState(row.config)) : new Set<string>();
@@ -2650,7 +2992,7 @@ async function hideTreasure(
         if (!origin) throw new PlaceNotFound();
         loop.run = { ...loop.run, origin };
     }
-    await settlePendingChest(installedAppId, loop, server, options);
+    await settlePendingChest(installedAppId, loop, server);
     // No more places to be had: the hunt goes on with the chests already down.
     const enough = async () => {
         if (loop.run.chests.length === 0) throw new PlaceNotFound();
@@ -2757,8 +3099,7 @@ async function hideTreasure(
 async function settlePendingChest(
     installedAppId: string,
     loop: Loop,
-    server: ServerContainer,
-    options: catalog.EventOptions<"treasure-hunt">
+    server: ServerContainer
 ): Promise<void> {
     const place = loop.run.place;
     const last = loop.run.chests.at(-1);
@@ -2888,11 +3229,22 @@ async function bingoBegin(
 /** Every few minutes each player is shown their own card again. */
 const CARD_AGAIN_TICKS = 90;
 
+/** Who is asked about for `noteOffMode`: in an event played in a space of
+ *  its own, only those inside it - never a watcher, nor the mode a racer had
+ *  before joining - and never an impostor's ghost, put in spectator by the
+ *  game itself. Anywhere else, everybody. */
+function offModeRead(preset: catalog.EventPreset): string {
+    if (catalog.playsOnStage(preset)) return commands.notSurvivalInside(stage.IN_ARENA);
+    if (catalog.playsInArena(preset))
+        return commands.notSurvivalInside(arena.IN_ARENA, impostor.GHOST_TAG);
+    return commands.NOT_SURVIVAL;
+}
+
 /** Whoever is in creative or spectator now, added to those the run has seen
  *  so (`offMode`), for good. Answers whether anybody new was. */
 async function noteOffMode(loop: Loop, server: ServerContainer): Promise<boolean> {
     const offMode = commands
-        .readWhere(await server.say([commands.NOT_SURVIVAL]))
+        .readWhere(await server.say([offModeRead(loop.run.preset)]))
         .map((one) => one.name);
     const noted = new Set(loop.run.offMode.map((name) => name.toLowerCase()));
     const fresh = offMode.filter((name) => !noted.has(name.toLowerCase()));
@@ -3195,7 +3547,7 @@ async function rareCatchTick(
 function roundIn(
     run: stored.EventRun,
     language: catalog.Language
-): { kind: messages.RoundKind; asked: string; accepted: string[]; truth: boolean | null } {
+): { kind: written.RoundKind; asked: string; accepted: string[]; truth: boolean | null } {
     const options = run.preset.options as catalog.EventOptions<"trivia">;
     const questions = [
         ...options.questions,
@@ -3261,7 +3613,7 @@ function roundOf(
     run: stored.EventRun,
     language: speech.Speech
 ): {
-    kind: messages.RoundKind;
+    kind: written.RoundKind;
     asked: string;
     answer: string;
     accepted: string[];
@@ -3609,7 +3961,12 @@ async function hordeDefense(
             lines.push(
                 // What is left of a wave out of time goes, so the next one
                 // starts clean.
-                ...(cleared ? [waves.MOUNTS_GONE] : [`kill @e[tag=${commands.MOB_TAG}]`]),
+                ...(cleared
+                    ? [commands.underTheWorld(`@e[tag=${waves.MOUNT_TAG}]`), waves.MOUNTS_GONE]
+                    : [
+                          commands.underTheWorld(`@e[tag=${commands.MOB_TAG}]`),
+                          `kill @e[tag=${commands.MOB_TAG}]`
+                      ]),
                 ...commands.titleCommands(
                     cleared
                         ? messages.waveCleared(wave + 1, language)
@@ -3801,6 +4158,11 @@ async function meteorShower(
 ): Promise<string | null> {
     const options = loop.run.preset.options as catalog.EventOptions<"meteor-shower">;
     const language = loop.language;
+    // Whether its craters can be infected here: asked once, before the first
+    // lands, so the landing says so only where it will happen.
+    if (options.infection)
+        loop.infects ??= await serverAtLeast(server, infection.SINCE).catch(() => false);
+    loop.rich ??= await serverAtLeast(server, meteors.RICH_SINCE).catch(() => false);
     const due = meteors.dueMeteors(
         now - loop.run.startsAt,
         loop.run.endsAt - loop.run.startsAt,
@@ -3830,6 +4192,8 @@ async function meteorShower(
             // Nowhere for this one: it is let go, and the next looked for afresh.
             loop.run = { ...loop.run, landings: loop.run.landings + 1, placeTries: 0 };
             await persist(installedAppId, loop);
+            if (loop.run.landings === options.meteors)
+                await heartIntoStanding(installedAppId, loop, server, options);
             break;
         }
         if (found) {
@@ -3845,7 +4209,7 @@ async function meteorShower(
     const checked: stored.EventRun["meteors"] = [];
     for (const meteor of loop.run.meteors) {
         const near =
-            meteor.blocks.length > 0 &&
+            meteor.blocks.length + meteor.crust.length > 0 &&
             players.some(
                 (one) =>
                     Math.hypot(
@@ -3854,21 +4218,23 @@ async function meteorShower(
                         one.z - (meteor.z + 0.5)
                     ) <= meteors.NEAR
             );
-        const whole = meteors.allOurs(meteor);
-        if (!near || (whole && commands.readTest(await server.say([whole])) === "passed")) {
+        if (!near) {
             checked.push(meteor);
             continue;
         }
-        const kept: typeof meteor.blocks = [];
-        for (const block of meteor.blocks) {
-            if (commands.readTest(await server.say([meteors.isOurs(block)])) !== "failed")
-                kept.push(block);
-        }
-        if (kept.length === 0) emptied += 1;
-        checked.push({ ...meteor, blocks: kept });
+        const blocks = await stillOurs(server, meteor.blocks);
+        // Its rim the same way: a block broken is forgotten, whatever is put
+        // there after.
+        const crust = await stillOurs(server, meteor.crust);
+        if (blocks.length === 0 && meteor.blocks.length > 0) emptied += 1;
+        checked.push({ ...meteor, blocks, crust });
     }
     if (
-        checked.some((meteor, at) => meteor.blocks.length !== loop.run.meteors[at]?.blocks.length)
+        checked.some(
+            (meteor, at) =>
+                meteor.blocks.length !== loop.run.meteors[at]?.blocks.length ||
+                meteor.crust.length !== loop.run.meteors[at]?.crust.length
+        )
     ) {
         loop.run = { ...loop.run, meteors: checked };
         await persist(installedAppId, loop);
@@ -3876,9 +4242,25 @@ async function meteorShower(
     if (emptied > 0)
         lines.push(commands.say(messages.tag(language) + messages.meteorMinedOut(language)));
 
+    if (options.infection) await infect(installedAppId, loop, server, lines);
+
     const live = loop.run.meteors.filter((meteor) => meteor.blocks.length > 0);
-    lines.push(...meteors.meteorTick(loop.run.meteors, options.ores), ...live.map(commands.beam));
-    // Each player pointed at the nearest meteor still to mine.
+    lines.push(
+        ...meteors.meteorTick(
+            loop.run.meteors,
+            options.ores,
+            meteors.heartOf(options.ores, loop.rich)
+        ),
+        ...live.map(commands.beam),
+        ...live.flatMap(meteors.smoulder)
+    );
+    // Each player pointed at the nearest meteor still to mine: an arrow from
+    // the way they look, and a line of light on the ground's way there while
+    // it is still out of sight.
+    const facing =
+        live.length > 0 && players.length > 0
+            ? commands.readFacing(await server.say([commands.FACING]))
+            : new Map<string, { yaw: number; pitch: number }>();
     for (const one of players) {
         const away = (meteor: (typeof live)[number]) =>
             Math.hypot(one.x - (meteor.x + 0.5), one.z - (meteor.z + 0.5));
@@ -3888,17 +4270,21 @@ async function meteorShower(
             continue;
         }
         const center = { x: nearest.x + 0.5, z: nearest.z + 0.5 };
+        const meters = Math.round(away(nearest));
+        const looking = facing.get(one.name);
         lines.push(
             commands.actionbarFor(
                 one.name,
                 messages.meteorGuide(
-                    Math.round(away(nearest)),
+                    meters,
                     commands.headingTo(one, center),
                     nearest.blocks.length,
-                    language
+                    language,
+                    looking ? commands.arrowTo(one, looking.yaw, center) : ""
                 )
             )
         );
+        if (meters > meteors.NEAR) lines.push(...meteors.trail(one.name, one, nearest));
     }
 
     if (loop.run.landings < options.meteors || live.length > 0) return null;
@@ -3908,10 +4294,86 @@ async function meteorShower(
 }
 
 /**
+ * Every meteor's infection a little further on (`meteor-infection.ts`): the
+ * crater's ring seeded the first time it is looked at, then a few cells a tick
+ * creeping out from a vein still there - each written down before it is
+ * placed, kept only once the game answers it changed, and set aside as missed
+ * otherwise. And whoever stands in it poisoned and slowed. Only from 1.19,
+ * where sculk veins are the game's.
+ */
+async function infect(
+    installedAppId: string,
+    loop: Loop,
+    server: ServerContainer,
+    lines: string[]
+): Promise<void> {
+    if (!loop.infects || loop.run.meteors.length === 0) return;
+    loop.infectTurn = (loop.infectTurn ?? 0) + 1;
+    const tries = infection.plan(loop.run.meteors, loop.infectTurn, Math.random);
+    if (tries.length > 0) {
+        const tried = (meteor: number) =>
+            tries.filter((one) => one.meteor === meteor).map((one) => one.to);
+        // Written down first: an end at any moment after takes away whatever
+        // of them took, and nothing else - it only clears a cell still a vein.
+        const before = loop.run.meteors;
+        loop.run = {
+            ...loop.run,
+            meteors: before.map((meteor, at) => ({
+                ...meteor,
+                infected: [...meteor.infected, ...tried(at)]
+            }))
+        };
+        await persist(installedAppId, loop);
+        const took = new Set<(typeof tries)[number]>();
+        for (const one of tries)
+            if (infection.grew(await server.say([infection.growLine(one.to, one.from)])))
+                took.add(one);
+        const of = (at: number, grown: boolean) =>
+            tries
+                .filter((one) => one.meteor === at && took.has(one) === grown)
+                .map((one) => one.to);
+        loop.run = {
+            ...loop.run,
+            meteors: before.map((meteor, at) => ({
+                ...meteor,
+                infected: [...meteor.infected, ...of(at, true)],
+                missed: [...meteor.missed, ...of(at, false)]
+            }))
+        };
+        await persist(installedAppId, loop);
+    }
+    for (const meteor of loop.run.meteors)
+        if (meteor.infected.length > 0)
+            lines.push(
+                ...infection.hurtLines(meteor),
+                infection.sporeLine(
+                    meteor,
+                    meteor.infected[Math.floor(Math.random() * meteor.infected.length)]!
+                )
+            );
+}
+
+/**
  * One meteor down on a place just found: the cells that are air now written
  * down first, then filled with ore - `keep`, so only air is ever filled - and
  * then only the cells that really hold that ore kept as the meteor's.
  */
+/**
+ * The blocks of a meteor that are still exactly what the event put there: all
+ * of them when one question says so, else each asked about alone. Any other
+ * answer than a plain "failed" - a chunk not loaded - keeps the block.
+ */
+async function stillOurs(
+    server: ServerContainer,
+    blocks: readonly meteors.MeteorBlock[]
+): Promise<meteors.MeteorBlock[]> {
+    if (blocks.length === 0) return [];
+    const whole = meteors.allOurs({ x: 0, y: 0, z: 0, blocks });
+    if (whole && commands.readTest(await server.say([whole])) === "passed") return [...blocks];
+    const answers = await commands.answersOf(server, blocks.map(meteors.isOurs));
+    return blocks.filter((_, at) => commands.readTest(answers[at] ?? "") !== "failed");
+}
+
 async function landMeteor(
     installedAppId: string,
     loop: Loop,
@@ -3920,12 +4382,40 @@ async function landMeteor(
     options: catalog.EventOptions<"meteor-shower">
 ): Promise<void> {
     const language = loop.language;
-    const cells = meteors.meteorCells(found, options.size, options.ores, Math.random);
-    const free: meteors.MeteorBlock[] = [];
-    for (const cell of cells) {
-        if (commands.readTest(await server.say([meteors.airTest(cell)])) === "passed")
-            free.push(cell);
-    }
+    // The heart only in the last meteor down: one rare block a shower.
+    const heart = meteors.heartAt(
+        options.ores,
+        loop.rich ?? false,
+        loop.run.landings,
+        options.meteors
+    );
+    const cells = meteors.meteorCells(found, options.size, options.ores, Math.random, heart);
+    const open = await commands.answersOf(server, cells.map(meteors.airTest));
+    const free = cells.filter((_, at) => commands.readTest(open[at] ?? "") === "passed");
+    // Its rim, where the server has the blocks: each into air, the ring round
+    // the heap's foot only over something solid, and the ring above only on
+    // rim that is going down too.
+    const rim = loop.rich && free.length > 0 ? meteors.crustCells(found, free, Math.random) : [];
+    const low = rim.filter((cell) => cell.y === found.y);
+    const rimAnswers = await commands.answersOf(server, [
+        ...rim.map(meteors.airTest),
+        ...low.map(meteors.groundTest)
+    ]);
+    const lowFree = new Set(
+        low
+            .filter(
+                (_, at) =>
+                    commands.readTest(rimAnswers[rim.indexOf(low[at]!)] ?? "") === "passed" &&
+                    commands.readTest(rimAnswers[rim.length + at] ?? "") === "failed"
+            )
+            .map((cell) => `${cell.x} ${cell.z}`)
+    );
+    const crust = rim.filter((cell, at) =>
+        cell.y === found.y
+            ? lowFree.has(`${cell.x} ${cell.z}`)
+            : commands.readTest(rimAnswers[at] ?? "") === "passed" &&
+              lowFree.has(`${cell.x} ${cell.z}`)
+    );
     // The chunks it lies across held until the end, so it can still be taken
     // away: the place's own and the column's, which finding it loaded, and the
     // ones round it nobody held already.
@@ -3944,7 +4434,18 @@ async function landMeteor(
     const index = loop.run.meteors.length;
     loop.run = {
         ...loop.run,
-        meteors: [...loop.run.meteors, { x: found.x, y: found.y, z: found.z, blocks: free }],
+        meteors: [
+            ...loop.run.meteors,
+            {
+                x: found.x,
+                y: found.y,
+                z: found.z,
+                blocks: free,
+                crust,
+                infected: [],
+                missed: []
+            }
+        ],
         chunks: [...loop.run.chunks, ...added],
         // The place and the column tried are the meteor's now, let go with
         // its chunks; the next one is looked for afresh.
@@ -3959,13 +4460,17 @@ async function landMeteor(
     await server.sayAll([
         ...added.map(chunks.holdChunk),
         ...free.map(meteors.placeBlock),
+        ...crust.map(meteors.placeBlock),
         commands.CLEAR_MARK
     ]);
-    const ours: meteors.MeteorBlock[] = [];
-    for (const block of free) {
-        if (commands.readTest(await server.say([meteors.isOurs(block)])) === "passed")
-            ours.push(block);
-    }
+    const placed = await commands.answersOf(server, [
+        ...free.map(meteors.isOurs),
+        ...crust.map(meteors.isOurs)
+    ]);
+    const ours = free.filter((_, at) => commands.readTest(placed[at] ?? "") === "passed");
+    const rimOurs = crust.filter(
+        (_, at) => commands.readTest(placed[free.length + at] ?? "") === "passed"
+    );
     // A meteor none of whose blocks took is no meteor: forgotten, its chunks
     // still let go at the end.
     loop.run = {
@@ -3973,11 +4478,17 @@ async function landMeteor(
         meteors:
             ours.length > 0
                 ? loop.run.meteors.map((meteor, at) =>
-                      at === index ? { ...meteor, blocks: ours } : meteor
+                      at === index ? { ...meteor, blocks: ours, crust: rimOurs } : meteor
                   )
                 : loop.run.meteors.filter((_, at) => at !== index)
     };
+    // None of its heap took, but some of its rim did: that rim taken away now,
+    // while it is still exactly what was put there.
+    if (ours.length === 0 && rimOurs.length > 0)
+        await server.sayAll(rimOurs.map(meteors.removeIfOurs));
     await persist(installedAppId, loop);
+    const heartLanded = !!heart && ours.some((block) => block.block === `minecraft:${heart}`);
+    if (heart && !heartLanded) await heartIntoStanding(installedAppId, loop, server, options);
     if (ours.length === 0) return;
     await server.sayAll([
         ...meteors.landingEffects(found),
@@ -3988,8 +4499,68 @@ async function landMeteor(
         commands.say(
             messages.tag(language) +
                 messages.meteorAt(found.x, found.y, found.z, ours.length, language)
-        )
+        ),
+        ...(heart && heartLanded
+            ? [
+                  commands.say(
+                      messages.tag(language) +
+                          messages.meteorHeart(heart, meteors.HEART_POINTS, language)
+                  )
+              ]
+            : []),
+        ...(options.infection && loop.infects
+            ? [commands.say(messages.tag(language) + messages.meteorInfected(language))]
+            : [])
     ]);
+}
+
+/**
+ * The shower's heart when its last meteor came down without it - let go, or
+ * its middle not open: swapped for one block still ore in the newest meteor
+ * standing, so a shower never ends with no heart at all.
+ */
+async function heartIntoStanding(
+    installedAppId: string,
+    loop: Loop,
+    server: ServerContainer,
+    options: catalog.EventOptions<"meteor-shower">
+): Promise<void> {
+    const heart = meteors.heartOf(options.ores, loop.rich ?? false);
+    if (!heart) return;
+    for (let index = loop.run.meteors.length - 1; index >= 0; index -= 1) {
+        const meteor = loop.run.meteors[index]!;
+        const into = (await stillOurs(server, meteor.blocks))[0];
+        if (!into) continue;
+        const block = { ...into, block: `minecraft:${heart}` };
+        const swap = (blocks: readonly meteors.MeteorBlock[]) =>
+            loop.run.meteors.map((one, at) =>
+                at === index
+                    ? {
+                          ...one,
+                          blocks: one.blocks.flatMap((cell) =>
+                              cell.x === into.x && cell.y === into.y && cell.z === into.z
+                                  ? blocks
+                                  : [cell]
+                          )
+                      }
+                    : one
+            );
+        loop.run = { ...loop.run, meteors: swap([block]) };
+        await persist(installedAppId, loop);
+        await server.sayAll([meteors.removeIfOurs(into), meteors.placeBlock(block)]);
+        if (commands.readTest(await server.say([meteors.isOurs(block)])) !== "passed") {
+            loop.run = { ...loop.run, meteors: swap([]) };
+            await persist(installedAppId, loop);
+            return;
+        }
+        await server.sayAll([
+            commands.say(
+                messages.tag(loop.language) +
+                    messages.meteorHeart(heart, meteors.HEART_POINTS, loop.language)
+            )
+        ]);
+        return;
+    }
 }
 
 /**
@@ -4022,6 +4593,7 @@ function stageTools(
             return found;
         },
         giveUpSite: (point, why) => retryPlace(installedAppId, loop, server, point, true, why),
+        lastSite: () => loop.run.placeTries + 1 >= placeLimit(loop, true),
         chat: () => newChat(server, loop),
         owed: async () => {
             const row = await readRow(installedAppId);
@@ -4042,7 +4614,12 @@ function stageTools(
             const { items } = loop.flavour ?? (loop.flavour = await stageFlavour(server));
             return items === "components" ? "item_components" : "item";
         },
-        stashOwner: { installedAppId, runId: loop.run.id, event: loop.run.preset.name }
+        stashOwner: { installedAppId, runId: loop.run.id, event: loop.run.preset.name },
+        dressing: () => dressingFor(installedAppId, server),
+        sceneryEra: async () => ({
+            nether: await serverAtLeast(server, [1, 16]).catch(() => false),
+            caves: await serverAtLeast(server, [1, 17]).catch(() => false)
+        })
     };
 }
 
@@ -4051,10 +4628,14 @@ function stageTools(
 async function newChat(server: ServerContainer, loop: Loop): Promise<string | null> {
     const said = await newLog(server, loop);
     if (!catalog.takesJoiners(loop.run.preset)) return said;
-    // A [Join] or [Leave] pressed in the chat reads as having typed it.
-    const pressed = [...(await readPresses(server)).entries()]
-        .map(([name, value]) => commands.pressedLine(name, value))
-        .filter((line): line is string => line !== null);
+    // A [Join] or [Leave] pressed in the chat reads as having typed it, and so
+    // does being brought in from the Events screen.
+    const pressed = [
+        ...[...(await readPresses(server)).entries()].map(([name, value]) =>
+            commands.pressedLine(name, value)
+        ),
+        ...loop.forcing.splice(0).map((name) => commands.pressedLine(name, commands.JOIN_VALUE))
+    ].filter((line): line is string => line !== null);
     if (pressed.length === 0) return said;
     return `${said ?? ""}${said && !said.endsWith("\n") ? "\n" : ""}${pressed.join("\n")}\n`;
 }
@@ -4266,6 +4847,13 @@ async function finish(
                 podium: placed.map((one) => one.name),
                 rounds: preset.kind === "trivia" ? { ...run.points } : {}
             };
+            // The season's fireworks over the arena while it still stands and
+            // everybody is in it; nothing out of season.
+            const cheer = ambience.winLines(run, placed[0]?.name ?? null, language);
+            if (cheer.length > 0) {
+                await server.sayAll(cheer).catch(() => undefined);
+                await pace.pause(ambience.ROCKET_HOLD_MS);
+            }
             // The kit off and their own things back first; only then the prizes.
             await bringBack(server);
             const online = new Set(
@@ -4298,7 +4886,8 @@ async function finish(
                         player: name,
                         reward: left,
                         event: preset.name,
-                        createdAt: Date.now()
+                        createdAt: Date.now(),
+                        trophy: null
                     });
             }
             // The boss's trophy, besides whatever the podium paid: to the most
@@ -4341,7 +4930,7 @@ async function finish(
             }
             lines.push(commands.say(messages.resultsHeader(preset.name, language)));
             if (catalog.playsInArena(preset))
-                lines.push(...arenaService.resultLines(run, language));
+                lines.push(...arenaService.resultLines(run, language, disqualified));
             if (preset.kind === "world-boss" && !run.decidedBy) {
                 lines.push(
                     commands.say(messages.bossEscaped(bossService.nameOf(run, language), language))
@@ -4456,6 +5045,7 @@ async function finish(
             // Everybody back where they were before the results are read to
             // them and before the rules they held are put back.
             await bringBack(server);
+            await unguardSpace(server, run.id).catch(() => undefined);
             await server.sayAll([...lines, ...cleanupOf(run)]);
             // What they dealt in it is not a fight the next event should wait out.
             await playing
@@ -4485,7 +5075,10 @@ async function finish(
         console.warn("polaris: finishing an event failed", installedAppId, String(error));
         if (arenaLeftover === undefined && catalog.playsInArena(preset))
             arenaLeftover = arenaService.leftoverOf(run, run.gamerules);
-        if (server) await server.sayAll(cleanupOf(run)).catch(() => undefined);
+        if (server) {
+            await unguardSpace(server, run.id).catch(() => undefined);
+            await server.sayAll(cleanupOf(run)).catch(() => undefined);
+        }
     } finally {
         releaseSidebar(loop.ownerId, installedAppId);
         await dropLink(loop);
@@ -4512,14 +5105,31 @@ async function finish(
                 : null,
         keptOut: run.keptOut ?? []
     };
+    const draw = await drawSettings(installedAppId);
     await updateEventState(installedAppId, (state) => ({
         ...stored.withHistory(
             { ...state, run: state.run?.id === run.id ? null : state.run },
             entry
         ),
         lastKind: preset.kind,
+        // Who sought first, the latest game's in front of the earlier ones, so
+        // the next hide and seek draws whoever sought longest ago.
+        lastSeekers:
+            preset.kind === "hide-and-seek"
+                ? seek.rememberSeekers(seek.stateOf(run.game)?.seekers ?? [], state.lastSeekers)
+                : state.lastSeekers,
+        nextRandomAt: afterAnEnd(draw, state.nextRandomAt, entry.endedAt),
         pending: stored.livePending([...state.pending, ...pending], Date.now()),
-        owedLines: stored.withOwedLines(state.owedLines, owedLines, Date.now()),
+        // Whoever it held and could not let go - off when it ended - let go
+        // when next seen: harmless to anybody already let go.
+        owedLines: stored.withOwedLines(
+            state.owedLines,
+            [
+                ...owedLines,
+                ...outsiders.owedRelease(run.heldOut ?? [], Date.now() + stored.PENDING_KEPT_MS)
+            ],
+            Date.now()
+        ),
         stageLeftovers: stage.withLeftover(state.stageLeftovers, stageLeftover),
         arenaLeftovers: arenaLeftover
             ? [...state.arenaLeftovers, arenaLeftover]
@@ -4568,7 +5178,10 @@ export function cleanupOf(run: stored.EventRun): string[] {
             break;
         case "meteor-shower": {
             const ores = (run.preset.options as catalog.EventOptions<"meteor-shower">).ores;
-            before.push(...meteors.meteorCleanup(run.meteors, ores));
+            before.push(
+                ...meteors.meteorCleanup(run.meteors, ores),
+                ...run.meteors.flatMap((meteor) => meteor.infected.map(infection.removeIfVein))
+            );
             break;
         }
         case "xp-boost":
@@ -4598,7 +5211,17 @@ export function cleanupOf(run: stored.EventRun): string[] {
             after.push(...dropper.SCORES_REMOVED);
             break;
         case "boat-race":
+        case "downhill-race":
             after.push(...boatRace.SCORES_REMOVED);
+            break;
+        case "nether-maze":
+            after.push(...netherMaze.SCORES_REMOVED);
+            break;
+        case "acid-rain":
+            after.push(...acidRain.SCORES_REMOVED);
+            break;
+        case "elytra-race":
+            after.push(...elytraRace.SCORES_REMOVED);
             break;
         case "rare-catch":
             after.push(...rareCatch.catchCleanup());
@@ -4612,6 +5235,8 @@ export function cleanupOf(run: stored.EventRun): string[] {
     }
     // An arena kind's own teams and counts (`ArenaGame.endLines`).
     after.push(...arenaService.endLines(run));
+    // Whoever it held near its space, their own game mode back (`kinds/outsiders`).
+    after.push(...outsiders.releaseAll(run.heldOut ?? []));
     // Operators' chat is given back last, so the tidying up does not fill it either.
     const feedback: string[] = commands.FEEDBACK_RULES.filter((rule) => rule in run.gamerules);
     const rules = Object.fromEntries(
@@ -4634,8 +5259,9 @@ async function cleanUpLater(
     run: stored.EventRun
 ): Promise<void> {
     await withServerContainer(ownerId, installedAppId, async (later) => {
-        if (later.running)
-            await chunks.sparing(later, () => chunks.heldBefore(run)).sayAll(cleanupOf(run));
+        if (!later.running) return;
+        await unguardSpace(later, run.id).catch(() => undefined);
+        await chunks.sparing(later, () => chunks.heldBefore(run)).sayAll(cleanupOf(run));
     }).catch(() => undefined);
 }
 
@@ -4692,17 +5318,25 @@ async function abandon(
         podium: [],
         disqualified: [],
         delivered: [],
-        search: null
+        search: null,
+        keptOut: run.keptOut ?? []
     };
     // An arena and whoever is in it are the minute sweep's to undo from here.
     const arenaLeftover = catalog.playsInArena(run.preset)
         ? arenaService.leftoverOf(run, run.gamerules)
         : null;
+    const draw = await drawSettings(installedAppId);
     await updateEventState(installedAppId, (state) =>
         state.run?.id === run.id
             ? {
                   ...stored.withHistory({ ...state, run: null }, entry),
                   lastKind: run.preset.kind,
+                  nextRandomAt: afterAnEnd(draw, state.nextRandomAt, now),
+                  owedLines: stored.withOwedLines(
+                      state.owedLines,
+                      outsiders.owedRelease(run.heldOut ?? [], now + stored.PENDING_KEPT_MS),
+                      now
+                  ),
                   // Its stage or arena, if it had one, is undone by the sweep from here.
                   stageLeftovers: stage.withLeftover(
                       state.stageLeftovers,
@@ -4718,26 +5352,29 @@ async function abandon(
 
 /**
  * Arenas still standing for somebody to be taken back from, tried again: who
- * is on now is sent back, and an arena nobody is left in comes down.
+ * is on now is sent back, and an arena nobody is left in comes down. Answers
+ * whether the server was there to try them on.
  */
 async function settleArenaLeftovers(
     ownerId: string,
     installedAppId: string,
     leftovers: readonly stored.ArenaLeftover[],
     language: catalog.Language
-): Promise<void> {
+): Promise<boolean> {
     const settled = new Map<string, stored.ArenaLeftover | null>();
     await withServerContainer(ownerId, installedAppId, async (server) => {
         if (!server.running) return;
+        const run = stored.readEventState((await readRow(installedAppId))?.config ?? {}).run;
         for (const one of leftovers) {
             const spared = chunks.sparing(server, () => chunks.heldBefore(one));
-            settled.set(one.id, await arenaService.closeArena(spared, one, language));
+            const live = run && run.id !== one.id ? liveColumns(run) : [];
+            settled.set(one.id, await arenaService.closeArena(spared, one, language, live));
         }
     }).catch((error: unknown) =>
         console.warn("polaris: settling an event's arena failed", installedAppId, String(error))
     );
-    if (settled.size === 0) return;
-    await updateEventState(installedAppId, (state) => ({
+    if (settled.size === 0) return false;
+    const written = await updateEventState(installedAppId, (state) => ({
         ...state,
         arenaLeftovers: state.arenaLeftovers.flatMap((one) => {
             if (!settled.has(one.id)) return [one];
@@ -4745,6 +5382,26 @@ async function settleArenaLeftovers(
             return next ? [next] : [];
         })
     }));
+    const kept = new Set(written?.arenaLeftovers.map((one) => one.id));
+    const dismissed = [...settled.values()].filter(
+        (one): one is stored.ArenaLeftover => written !== null && one !== null && !kept.has(one.id)
+    );
+    if (dismissed.length > 0)
+        await withServerContainer(ownerId, installedAppId, async (server) => {
+            if (!server.running) return;
+            for (const one of dismissed)
+                await arenaService.letGo(
+                    chunks.sparing(server, () => chunks.heldBefore(one)),
+                    one
+                );
+        }).catch((error: unknown) =>
+            console.warn(
+                "polaris: letting an arena's chunks go failed",
+                installedAppId,
+                String(error)
+            )
+        );
+    return true;
 }
 
 /** A score the way the podium says it: `12 points`, `3:20` for time on the hill. */
@@ -4860,9 +5517,27 @@ async function survivorsOf(server: ServerContainer, run: stored.EventRun): Promi
     return on.filter((name) => took.has(name.toLowerCase()) && (deaths.get(name) ?? 0) === 0);
 }
 
+/** Whether the server runs mods (`moddedServer`), read from its settings; an
+ *  unreadable one counts as modded, so a flag it cannot judge never disqualifies. */
+async function moddedInstall(installedAppId: string): Promise<boolean> {
+    try {
+        const install = await prisma.installedApp.findUnique({
+            where: { id: installedAppId },
+            select: { applicationId: true, ownerId: true }
+        });
+        if (!install?.applicationId) return true;
+        const { listEnvVars } = await Promise.resolve(host.envVarService);
+        const vars = await listEnvVars("application", install.applicationId, install.ownerId);
+        return moddedServer(new Map(vars.map((one) => [one.key, one.value ?? ""])));
+    } catch {
+        return true;
+    }
+}
+
 /**
  * Who the anti-cheat caught while the event ran: a honeypot dug to, or an alert
- * from Polaris's own engine. Kept off the podium and out of the prizes.
+ * from Polaris's own engine that proves something there (`disqualifiesFromEvent`).
+ * Kept off the podium and out of the prizes.
  */
 async function disqualifiedSince(installedAppId: string, since: number): Promise<Set<string>> {
     const found = new Set<string>();
@@ -4873,10 +5548,17 @@ async function disqualifiedSince(installedAppId: string, since: number): Promise
                 found.add(evidence.name.toLowerCase());
         }
     }
-    const flagged = await prisma.minecraftAnticheatFlag
-        .groupBy({ by: ["player"], where: { installedAppId, at: { gte: new Date(since) } } })
-        .catch(() => []);
-    for (const one of flagged) found.add(one.player.toLowerCase());
+    const [flagged, modded] = await Promise.all([
+        prisma.minecraftAnticheatFlag
+            .groupBy({
+                by: ["player", "check"],
+                where: { installedAppId, at: { gte: new Date(since) } }
+            })
+            .catch(() => []),
+        moddedInstall(installedAppId)
+    ]);
+    for (const one of flagged)
+        if (disqualifiesFromEvent(one.check, modded)) found.add(one.player.toLowerCase());
     return found;
 }
 
@@ -4901,6 +5583,14 @@ async function give(
                         messages.droppedAtFeet(one.dropped, one.label ?? one.id, speech.EVERY)
                 )}`
         );
+    const mended = delivery.mendedOf(handed.delivery);
+    if (mended)
+        told.push(
+            `tellraw ${name} ${commands.text(
+                messages.tag(speech.EVERY) +
+                    messages.mendedWith(mended.count, mended.points, mended.rest > 0, speech.EVERY)
+            )}`
+        );
     if (told.length > 0) await server.sayAll(told);
     return {
         left: handed.left ? { items: [...handed.left.items], levels: handed.left.levels } : null,
@@ -4916,29 +5606,8 @@ async function give(
     };
 }
 
-const VERSION_LINE = "Starting minecraft server version [^ ]*";
-
-/**
- * The version the server said it started as, out of its log; null when unread.
- *
- * The line is written once, when the server starts, and the log is rolled over
- * into `logs/<date>-<n>.log.gz` at the first midnight after that - so a server
- * that has been up since yesterday has no such line in `latest.log`. The newest
- * archive that has it is then this run's start: every start rolls the log over
- * too, so an older start is always in an older file.
- */
-async function versionOf(server: ServerContainer): Promise<string | null> {
-    const read = async (script: string) => {
-        const result = await server.run(["sh", "-c", script]).catch(() => null);
-        return /version (\S+)/.exec(result?.output ?? "")?.[1] ?? null;
-    };
-    return (
-        (await read(`grep -m1 -o '${VERSION_LINE}' ${LOG_FILE}`)) ??
-        (await read(
-            `for f in $(ls -t ${LOG_DIR}/*.log.gz 2>/dev/null | head -n 60); do gzip -dc "$f" 2>/dev/null | grep -m1 -o '${VERSION_LINE}' && break; done`
-        ))
-    );
-}
+/** The version the server said it started as, out of its log; null when unread. */
+const versionOf = serverVersion;
 
 /**
  * Whether this server runs at least a version. Out of its log when it can be
@@ -4951,6 +5620,24 @@ async function versionOf(server: ServerContainer): Promise<string | null> {
 async function nameSpelling(server: ServerContainer): Promise<NameSpelling> {
     if (await serverAtLeast(server, [1, 21, 5])) return "text";
     return (await serverAtLeast(server, [1, 20, 5])) ? "json" : "tag";
+}
+
+/**
+ * The season an arena about to go up is dressed for (`kinds/arena-decor`), with
+ * what this server's version can show of it; null out of season or switched
+ * off. Asked once per arena, as it is built.
+ */
+async function dressingFor(
+    installedAppId: string,
+    server: ServerContainer
+): Promise<decor.Dressing | null> {
+    const season = await eventDecoration(installedAppId);
+    if (!season) return null;
+    const lanterns = await serverAtLeast(server, [1, 14]).catch(() => false);
+    const soulLanterns = lanterns && (await serverAtLeast(server, [1, 16]).catch(() => false));
+    const snowflakes = soulLanterns && (await serverAtLeast(server, [1, 17]).catch(() => false));
+    const components = snowflakes && (await serverAtLeast(server, [1, 20, 5]).catch(() => false));
+    return { season, era: { lanterns, soulLanterns, snowflakes, components } };
 }
 
 async function serverAtLeast(server: ServerContainer, wanted: readonly number[]): Promise<boolean> {
@@ -5140,13 +5827,10 @@ async function sweepOne(
     }
     // Arenas somebody is still to be taken back from, whatever else is on -
     // but not while an end is being handed out, which settles its own.
-    if (state.arenaLeftovers.length > 0 && !loops.get(installedAppId)?.finishing) {
-        await settleArenaLeftovers(
-            ownerId,
-            installedAppId,
-            state.arenaLeftovers,
-            settings.settings.language
-        );
+    // Those left for the operator wait for them (`retryArena`).
+    const unsettled = state.arenaLeftovers.filter((one) => !arenaService.leftForOperator(one));
+    if (unsettled.length > 0 && !loops.get(installedAppId)?.finishing) {
+        await settleArenaLeftovers(ownerId, installedAppId, unsettled, settings.settings.language);
     }
     if (state.run) {
         if (settings.settings.random.enabled) await noteDrawBlocked(installedAppId, state, now);
@@ -5224,7 +5908,13 @@ async function sweepOne(
         const needed = catalog.activeNeeded(preset, settings.settings);
         const ready = activeFor(preset);
         if (ready < needed) {
-            const where = catalog.needsOverworld(preset) ? " in the Overworld" : "";
+            const counted = catalog.countedWhere(preset);
+            const where =
+                counted === "yes"
+                    ? " in the Overworld"
+                    : counted === "sky"
+                      ? " (somebody has to be in the Overworld to hold it near)"
+                      : "";
             await skip(
                 installedAppId,
                 preset,
@@ -5311,6 +6001,32 @@ async function sweepOne(
     }
 }
 
+/**
+ * The columns a live run holds or is putting something up in: its place and
+ * the column it is trying, its stage, the site and box of its arena. A
+ * leftover's proved volume over any of them is not swept until it ends
+ * (`stage.sweepHeld`).
+ */
+function liveColumns(run: stored.EventRun | null): stage.Area[] {
+    if (!run) return [];
+    const column = (at: { x: number; z: number }): stage.Area => ({
+        x1: Math.floor(at.x),
+        z1: Math.floor(at.z),
+        x2: Math.floor(at.x),
+        z2: Math.floor(at.z)
+    });
+    return [
+        ...(run.place ? [column(run.place)] : []),
+        ...(run.target ? [column(run.target)] : []),
+        ...(run.stage?.origin ? [column(run.stage.origin)] : []),
+        ...(run.stage?.area ? [run.stage.area] : []),
+        ...(run.stage?.proved ? [stage.areaOf(run.stage.proved)] : []),
+        ...(run.stage?.boxes ?? []).map(stage.areaOf),
+        ...(run.site ? [stage.areaOf(run.site)] : []),
+        ...(run.arena ? [stage.areaOf(run.arena.box)] : [])
+    ];
+}
+
 /** Every arena left from an event that is over, settled as far as it can be now. */
 async function settleStageLeftovers(
     ownerId: string,
@@ -5323,10 +6039,11 @@ async function settleStageLeftovers(
         const due = current.stageLeftovers.filter((one) => one.runId !== current.run?.id);
         if (due.length === 0) return null;
         const flavour = await stageFlavour(server);
+        const live = liveColumns(current.run);
         const after = new Map<string, stage.Leftover | null>();
         for (const one of due) {
             const spared = chunks.sparing(server, () => chunks.heldBefore(one));
-            after.set(one.runId, await stageService.settle(spared, one, flavour, language));
+            after.set(one.runId, await stageService.settle(spared, one, flavour, language, live));
         }
         return after;
     });
@@ -5363,7 +6080,8 @@ async function skip(
             podium: [],
             disqualified: [],
             delivered: [],
-            search: null
+            search: null,
+            keptOut: []
         })
     );
 }

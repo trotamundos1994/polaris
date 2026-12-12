@@ -21,8 +21,25 @@ import { askerOf, readLiveInventory } from "./inventory-service";
 import { EQUIPMENT_SLOTS, parseStack, type InventoryItem } from "./inventory";
 import { withServerContainer, type ServerContainer } from "./service";
 import { recentlyGivenItems as recentlyGiven } from "../recent-items";
-import { AIR, itemArgument, replaceSlot, type ItemArgumentRefusal } from "./item-argument";
+import {
+    AIR,
+    itemArgument,
+    itemDataArgument,
+    replaceSlot,
+    type ItemArgumentRefusal
+} from "./item-argument";
 import { host } from "@polaris/app-host";
+import { serverVersion } from "./server-version";
+import { versionAtLeast } from "./version-compare";
+import type { Enchantment } from "./item-details";
+import { PROBE_COMPONENTS, commandKnown, probeParsed } from "./events/commands";
+import {
+    availableEnchantments,
+    enchantFormatFor,
+    enchantedStack,
+    withEnchantments,
+    type EnchantFormat
+} from "./enchantments";
 
 const { patchInstallConfig, readInstallConfig } = host.appsInstallConfig;
 
@@ -44,7 +61,14 @@ export type WriteRefusal =
     | "occupied"
     | "indivisible"
     | "recipient"
-    | "same";
+    | "same"
+    | "rejected"
+    | "enchantUnsupported"
+    | "dataUnsupported"
+    | "dataComponents"
+    | "dataTag"
+    | "dataRejected"
+    | "dataUnreadable";
 
 export class ItemWriteError extends Error {
     constructor(
@@ -64,7 +88,14 @@ const REFUSALS: Record<WriteRefusal, string> = {
     occupied: gameMessage("games", "lib.move.occupied"),
     indivisible: gameMessage("games", "lib.move.indivisible"),
     recipient: gameMessage("games", "lib.move.recipient"),
-    same: gameMessage("games", "lib.move.same")
+    same: gameMessage("games", "lib.move.same"),
+    rejected: gameMessage("games", "lib.move.rejected"),
+    enchantUnsupported: gameMessage("games", "lib.move.enchantUnsupported"),
+    dataUnsupported: gameMessage("games", "lib.move.dataUnsupported"),
+    dataComponents: gameMessage("games", "lib.move.dataComponents"),
+    dataTag: gameMessage("games", "lib.move.dataTag"),
+    dataRejected: gameMessage("games", "lib.move.dataRejected"),
+    dataUnreadable: gameMessage("games", "lib.move.dataUnreadable")
 };
 
 function refuse(why: WriteRefusal): never {
@@ -100,11 +131,20 @@ export function sameStack(left: InventoryItem | null, right: InventoryItem | nul
     );
 }
 
+/** What the game answers a slot write that went in: "Replaced a slot on Ana
+ *  with [Bow]", from either spelling of the command. */
+const REPLACED = /^Replaced a slot\b/i;
+
+/** Whether the game's answer to a slot write says the stack went in. */
+export function slotReplaced(reply: string): boolean {
+    return REPLACED.test(stripFormatting(reply).trim());
+}
+
 /**
- * Put a stack in a slot, or empty it.
+ * Put a stack in a slot, or empty it. Answers what the game said to it.
  *
  * The command is chosen once per server and remembered: the modern one is tried,
- * and a server that does not have it says so in a sentence this recognises rather
+ * and a server that does not have it says so in a sentence this recognizes rather
  * than in an exit code.
  */
 export async function writeSlot(
@@ -114,7 +154,7 @@ export async function writeSlot(
     slot: number,
     argument: string,
     count: number
-): Promise<void> {
+): Promise<string> {
     const named = replaceSlot(slot);
     if (!named) refuse("unsupported");
     const stored = await storedCommand(installedAppId);
@@ -122,7 +162,7 @@ export async function writeSlot(
     const reply = await server.say(argv(first, player, named, argument, count));
     if (!UNKNOWN_COMMAND.test(stripFormatting(reply))) {
         if (!stored) await patchInstallConfig(installedAppId, { [COMMAND_KEY]: first });
-        return;
+        return reply;
     }
     // Only reached on a server that has neither spelling, or an older one seen
     // for the first time. Either way the answer is one more attempt, not a guess.
@@ -130,6 +170,7 @@ export async function writeSlot(
     const legacy = await server.say(argv("replaceitem", player, named, argument, count));
     if (UNKNOWN_COMMAND.test(stripFormatting(legacy))) refuse("unsupported");
     await patchInstallConfig(installedAppId, { [COMMAND_KEY]: "replaceitem" });
+    return legacy;
 }
 
 function argv(
@@ -173,10 +214,133 @@ export async function giveToSlot(
     player: string,
     slot: number,
     itemId: string,
-    count: number
+    count: number,
+    /** Put on it as it goes in. None, or absent, is the plain item. */
+    enchantments: readonly Enchantment[] = []
 ): Promise<void> {
     await withServerContainer(ownerId, installedAppId, async (server) => {
-        await writeSlot(server, installedAppId, player, slot, itemId, count);
+        const argument = await argumentFor(server, itemId, enchantments);
+        const reply = await writeSlot(server, installedAppId, player, slot, argument, count);
+        if (enchantments.length > 0 && !slotReplaced(reply)) refuse("rejected");
+    });
+}
+
+/** How this server writes enchantments, and which it has. */
+export interface EnchantContext {
+    readonly format: EnchantFormat;
+    /** The version it started as, where its log says. */
+    readonly version: string | null;
+    /** The vanilla enchantments it has. */
+    readonly available: string[];
+}
+
+/** A probe only a server that writes enchantments as a plain map parses (1.21.5). */
+const PROBE_ENCHANT_MAP =
+    'clear @a[tag=pe_probe] minecraft:stone[minecraft:enchantments={"minecraft:sharpness":1}] 0';
+
+/** A probe any server with `/data` (1.13) knows. */
+const PROBE_DATA = "data get entity @e[tag=pe_probe,limit=1]";
+
+/**
+ * How this server writes enchantments. Out of the version in its log; when that
+ * cannot be read, out of which spelling the game parses. Refused on Bedrock and
+ * before 1.13, where enchantments are numbers this does not write.
+ */
+export async function enchantContextOf(server: ServerContainer): Promise<EnchantContext> {
+    if (server.edition !== "java") refuse("enchantUnsupported");
+    const version = await serverVersion(server);
+    let format: EnchantFormat | null;
+    if (version !== null) {
+        format = enchantFormatFor(version, versionAtLeast);
+    } else {
+        const ask = (line: string) => server.say([line]).catch(() => "");
+        if (probeParsed(await ask(PROBE_ENCHANT_MAP))) format = "map";
+        else if (probeParsed(await ask(PROBE_COMPONENTS))) format = "levels";
+        else format = commandKnown(await ask(PROBE_DATA)) ? "tag" : null;
+    }
+    if (format === null) refuse("enchantUnsupported");
+    return { format, version, available: availableEnchantments(version, format, versionAtLeast) };
+}
+
+/**
+ * The item with this data written after its id, the way this server's version
+ * reads it (`itemDataArgument`): components from 1.20.5, a compound before.
+ * The era is the one enchanting finds (`enchantContextOf`), which needs Java
+ * 1.13 or later.
+ */
+async function dataArgumentFor(server: ServerContainer, itemId: string, data: string): Promise<string> {
+    const format = await enchantContextOf(server)
+        .then((context) => context.format)
+        .catch((caught: unknown) => {
+            if (caught instanceof ItemWriteError && caught.why === "enchantUnsupported")
+                refuse("dataUnsupported");
+            throw caught;
+        });
+    const era = format === "tag" ? "tag" : "components";
+    const argument = itemDataArgument(itemId, data, era);
+    if (argument.ok) return argument.value;
+    if (argument.why === "wrong-form") refuse(era === "tag" ? "dataTag" : "dataComponents");
+    refuse("dataUnreadable");
+}
+
+/** What an item is given as: its id, the id with these enchantments on it, or
+ *  the id with the data somebody asked for. */
+async function argumentFor(
+    server: ServerContainer,
+    itemId: string,
+    enchantments: readonly Enchantment[],
+    data?: string
+): Promise<string> {
+    if (data) {
+        if (enchantments.length > 0) refuse("dataUnreadable");
+        return dataArgumentFor(server, itemId, data);
+    }
+    if (enchantments.length === 0) return itemId;
+    const { format } = await enchantContextOf(server);
+    const stack = enchantedStack(itemId, enchantments, format);
+    if (stack === null) refuse("unreadable");
+    const argument = itemArgument(stack);
+    if (!argument.ok) refuse(argument.why);
+    return argument.value;
+}
+
+/**
+ * Give a stack in a slot exactly these enchantments, and nothing else about it
+ * changes.
+ *
+ * Checked like a move: the slot is read again and compared with what the screen
+ * showed, on everything, so a stack that moved, wore down or was swapped while
+ * the dialog was open is left alone rather than overwritten. Then only the one
+ * enchantment field of its own compound is rewritten (`withEnchantments`), and
+ * it goes back in the same slot at the same count.
+ */
+export async function rewriteEnchantments(
+    ownerId: string,
+    installedAppId: string,
+    player: string,
+    slot: number,
+    expected: InventoryItem,
+    enchantments: readonly Enchantment[]
+): Promise<InventoryItem> {
+    return withServerContainer(ownerId, installedAppId, async (server) => {
+        const { format } = await enchantContextOf(server);
+        const source = await readSlot(server, player, slot);
+        if (source === null) refuse("gone");
+        if (!sameStack(source, expected)) refuse("moved");
+        const changed = withEnchantments(source, enchantments, format);
+        if (changed === null) refuse("unreadable");
+        const argument = itemArgument(changed);
+        if (!argument.ok) refuse(argument.why);
+        const reply = await writeSlot(
+            server,
+            installedAppId,
+            player,
+            slot,
+            argument.value,
+            source.count
+        );
+        if (!slotReplaced(reply)) refuse("rejected");
+        return changed;
     });
 }
 
@@ -252,11 +416,14 @@ export async function clearItem(
     installedAppId: string,
     player: string,
     itemId: string,
-    count: number
+    count: number,
+    /** Only the stacks with this data (`itemDataArgument`). None is every one. */
+    data?: string
 ): Promise<string> {
-    return withServerContainer(ownerId, installedAppId, (server) =>
-        server.say(["clear", player, itemId, String(count)])
-    );
+    return withServerContainer(ownerId, installedAppId, async (server) => {
+        const argument = data ? await dataArgumentFor(server, itemId, data) : itemId;
+        return server.say(["clear", player, argument, String(count)]);
+    });
 }
 
 /**
@@ -275,23 +442,36 @@ export async function giveItem(
     installedAppId: string,
     player: string,
     itemId: string,
-    total: number
+    total: number,
+    /** Put on every stack given. None, or absent, is the plain item. */
+    enchantments: readonly Enchantment[] = [],
+    /** Data written on every stack given (`itemDataArgument`), in place of
+     *  enchantments. */
+    data?: string
 ): Promise<{ given: number; output: string }> {
     const stacks = stacksFor(itemId, total);
     return withServerContainer(ownerId, installedAppId, async (server) => {
+        const argument = await argumentFor(server, itemId, enchantments, data);
         const said: string[] = [];
         let given = 0;
         for (const stack of stacks) {
-            said.push(
-                stripFormatting(await server.say(["give", player, itemId, String(stack)])).trim()
-            );
+            const reply = stripFormatting(
+                await server.say(["give", player, argument, String(stack)])
+            ).trim();
+            said.push(reply);
+            // A stack the server refused - an enchantment this version does not
+            // have - is not counted as given, and the rest are not tried.
+            if ((enchantments.length > 0 || data) && !GAVE.test(reply)) {
+                if (given === 0) refuse(data ? "dataRejected" : "rejected");
+                break;
+            }
             given += stack;
         }
         return { given, output: said.filter(Boolean).join("\n") };
     });
 }
 
-/** Empty everything a player carries, armour and offhand included. */
+/** Empty everything a player carries, armor and offhand included. */
 export async function clearInventory(
     ownerId: string,
     installedAppId: string,
@@ -410,7 +590,7 @@ export async function transferInventory(
 }
 
 /** What has recently been handed out on this server, most recent first - the
- *  palette opens on it rather than on the whole catalogue. Read from the audit
+ *  palette opens on it rather than on the whole catalog. Read from the audit
  *  log; see `recent-items`, which ARK's picker shares. */
 export async function recentlyGivenItems(installedAppId: string, limit = 12): Promise<string[]> {
     return recentlyGiven("minecraft.give", installedAppId, normalizeItemId, limit);

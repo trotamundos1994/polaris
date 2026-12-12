@@ -30,6 +30,7 @@
 import * as Y from "yjs";
 import * as XLSX from "xlsx";
 import * as deck from "./deck";
+import * as preview from "./preview";
 import * as core from "@polaris/core";
 import { writeDocx, writePptx } from "./ooxml";
 import { OFFICE_FIELDS, openDocument } from "./content";
@@ -169,7 +170,7 @@ function runOf(text: string, marks: MarkAttributes | undefined): core.DocRun {
         ...(marks?.strike ? { strike: true } : {}),
         ...(marks?.code ? { code: true } : {}),
         ...(color ? { color } : {}),
-        // A highlight with no colour of its own is the editor's default yellow.
+        // A highlight with no color of its own is the editor's default yellow.
         ...(marks?.highlight ? { highlight: highlight ?? "#fef08a" } : {}),
         ...(font ? { font } : {}),
         ...(size ? { sizePt: Number(size[1]) } : {}),
@@ -316,13 +317,11 @@ function comparisonRows(doc: Y.Doc): string[][] {
 /** A deck, as its slides' words. */
 function deckSlides(doc: Y.Doc): { notes: string; lines: string[] }[] {
     const slides = doc.getArray<deck.Slide>(OFFICE_FIELDS.slides.slides).toArray();
-    const boxes = new Map<string, deck.Box>(doc.getMap<deck.Box>(OFFICE_FIELDS.slides.boxes));
+    const boxes = new Map<string, unknown>(doc.getMap<unknown>(OFFICE_FIELDS.slides.boxes));
+    const notes = new Map<string, unknown>(doc.getMap<unknown>(OFFICE_FIELDS.slides.notes));
     return slides.map((slide) => ({
-        notes: slide.notes ?? "",
-        lines: deck
-            .boxesOn(slide.id, boxes)
-            .map((box) => box.text.trim())
-            .filter(Boolean)
+        notes: deck.notesOf(slide, notes),
+        lines: deck.boxesOn(slide.id, boxes).map(deck.boxWords).filter(Boolean)
     }));
 }
 
@@ -415,4 +414,52 @@ export async function exportDocument(
     // A drawing leaves through the canvas that is already showing it - see the
     // note at the top of this file.
     return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* The home's preview                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The start of a document, for its tile on the Office home - see `preview`.
+ *
+ * Read with the same walkers as the exports, so a tile shows what an export
+ * would. A sheet is read only as far as the corner a tile draws: building the
+ * whole grid of a large workbook to keep twelve rows of it is the work this
+ * avoids.
+ */
+export function previewDocument(
+    kind: core.OfficeKind,
+    stored: Uint8Array | null
+): preview.OfficePreview {
+    if (!stored || stored.length === 0) return { kind: "none" };
+    const doc = openDocument(stored);
+    if (kind === "doc") return { kind, blocks: preview.clipBlocks(docBlocks(doc)) };
+    if (kind === "sheet") return { kind, rows: preview.clipGrid(sheetCorner(doc)) };
+    if (kind === "comparison") return { kind, rows: preview.clipGrid(comparisonRows(doc)) };
+    if (kind === "slides") return { kind, ...preview.clipSlides(deckSlides(doc)) };
+    // A drawing is shapes rather than words; its tile keeps the kind's icon.
+    return { kind: "none" };
+}
+
+/** The top-left corner of a workbook's first sheet - the one a CSV export
+ *  takes - and nothing past it. */
+function sheetCorner(doc: Y.Doc): string[][] {
+    const cells = doc.getMap<{ v?: unknown }>(OFFICE_FIELDS.sheet.cells);
+    const rows: string[][] = [];
+    let sheet: string | null = null;
+    for (const [key, cell] of cells) {
+        const at = readCellKey(key);
+        if (!at) continue;
+        sheet ??= at.sheetId;
+        if (at.sheetId !== sheet) continue;
+        if (at.row >= preview.PREVIEW_ROWS || at.column >= preview.PREVIEW_COLUMNS) continue;
+        const value = cell?.v;
+        if (value === undefined || value === null) continue;
+        const row = (rows[at.row] ??= []);
+        row[at.column] = String(value);
+    }
+    return Array.from({ length: rows.length }, (_, at) =>
+        Array.from({ length: preview.PREVIEW_COLUMNS }, (_, column) => rows[at]?.[column] ?? "")
+    );
 }

@@ -23,16 +23,28 @@
 import { cache } from "react";
 import { prisma } from "@polaris/db";
 import { getAuthMailStatus } from "@/lib/auth-mail";
+import { phoneCodeRoute } from "@/lib/messaging/code-senders";
 import { getSetting, setSetting } from "@/lib/setting-store";
-import { getUserSecurity, twoFactorEnabled } from "@polaris/auth";
+import { securityProfileOf } from "@/lib/security-profile";
+import {
+    advancedProtectionEnrolled,
+    advancedProtectionOwesKey,
+    getUserSecurity,
+    securityProfileOwesKey,
+    securityProfileRequiresKey,
+    twoFactorEnabled
+} from "@polaris/auth";
 import {
     INSTANCE_SECURITY_DEFAULTS,
+    INSTANCE_SECURITY_SETTING_KEY,
     instanceSecuritySchema,
+    phishingResistantApplies,
+    securityProfileBindsSession,
     type InstanceSecurityPolicy,
     type SecondFactorEnrollment
 } from "@polaris/core";
 
-const POLICY_KEY = "security.second-factor";
+const POLICY_KEY = INSTANCE_SECURITY_SETTING_KEY;
 
 /**
  * What this instance asks for. Anything unreadable reads as the defaults rather
@@ -95,11 +107,56 @@ export async function enrollmentOptions(userId: string): Promise<EnrollmentOptio
  * Asked on every request behind the session guard, so it answers on the policy
  * alone for the deployments that ask for nothing - which is one memoized read -
  * and only then looks at the account.
+ *
+ * A security profile always asks for a factor too, but only of a session opened
+ * once the profile was in force (`sessionCreatedAt`): one already open when it was
+ * chosen meets it at its next sign-in, never in the middle of being used.
  */
-export async function owesSecondFactor(userId: string): Promise<boolean> {
+export async function owesSecondFactor(
+    userId: string,
+    sessionCreatedAt?: Date
+): Promise<boolean> {
     const policy = await getInstanceSecurity();
-    if (!policy.requireSecondFactor) return false;
+    const required =
+        policy.requireSecondFactor ||
+        (sessionCreatedAt !== undefined &&
+            securityProfileBindsSession(await securityProfileOf(userId), sessionCreatedAt));
+    if (!required) return false;
     return !(await twoFactorEnabled(userId));
+}
+
+/**
+ * Whether this account has to confirm a phone number before it is let any further.
+ *
+ * Held only when a confirmation code can actually reach it: the instance asks for
+ * a phone, the account has no confirmed one, and there is a WhatsApp channel to
+ * send the code through - the deployment's sender, or the account's own. An
+ * account no code can reach is let through rather than stranded, and an
+ * administrator is never held, so whoever can turn the requirement off can always
+ * get to the screen that does.
+ *
+ * `known` carries what the caller has already read about the account, so the
+ * session guard does not pay for the same row twice.
+ */
+export async function owesPhone(
+    userId: string,
+    known?: { isAdmin: boolean; phoneVerified: boolean }
+): Promise<boolean> {
+    const { requirePhone } = await getInstanceSecurity();
+    if (!requirePhone) return false;
+    let account = known;
+    if (!account) {
+        const row = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                isAdmin: true,
+                phones: { where: { verifiedAt: { not: null } }, select: { id: true }, take: 1 }
+            }
+        });
+        account = { isAdmin: row?.isAdmin === true, phoneVerified: (row?.phones.length ?? 0) > 0 };
+    }
+    if (account.isAdmin || account.phoneVerified) return false;
+    return (await phoneCodeRoute(userId)) !== null;
 }
 
 /**
@@ -118,6 +175,51 @@ export async function owesSecondFactor(userId: string): Promise<boolean> {
  * whatever this returns, so the answer only ever matters for the accounts that
  * have one.
  */
+/**
+ * Whether this session still owes a passkey or security-key sign-in under the
+ * instance's policy: the policy covers the account, and the session was opened
+ * some other way. A session whose sign-in was never recorded (opened before
+ * Polaris noted how, or its note lost) owes it too - an unknown sign-in is not
+ * treated as a phishing-resistant one.
+ *
+ * Costs nothing while the requirement is off, which is every instance until an
+ * administrator turns it on.
+ */
+export async function owesPhishingResistantSignIn(
+    userId: string,
+    sessionId: string,
+    isAdmin?: boolean
+): Promise<boolean> {
+    // The account's own advanced protection asks the same of new sign-ins,
+    // whatever the instance requires.
+    if (await advancedProtectionOwesKey(userId, sessionId)) return true;
+    // So does a Maximum security profile.
+    const profile = await securityProfileOf(userId);
+    if (await securityProfileOwesKey(userId, sessionId, profile)) return true;
+    const { requirePhishingResistant: scope } = await getInstanceSecurity();
+    if (scope === "off") return false;
+    const admin =
+        isAdmin ??
+        (await prisma.user.findUnique({ where: { id: userId }, select: { isAdmin: true } }))
+            ?.isAdmin === true;
+    if (!phishingResistantApplies(scope, admin)) return false;
+    const state = await prisma.sessionState.findUnique({
+        where: { sessionId },
+        select: { signInMethod: true }
+    });
+    return state?.signInMethod !== "passkey";
+}
+
+/** Whether the policy asks this account for passkey sign-ins at all. */
+export async function phishingResistantRequiredFor(userId: string): Promise<boolean> {
+    if (await advancedProtectionEnrolled(userId)) return true;
+    if (await securityProfileRequiresKey(userId)) return true;
+    const { requirePhishingResistant: scope } = await getInstanceSecurity();
+    if (scope === "off") return false;
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { isAdmin: true } });
+    return phishingResistantApplies(scope, user?.isAdmin === true);
+}
+
 export async function connectionSignInChallenged(userId: string): Promise<boolean> {
     const policy = await getInstanceSecurity();
     if (policy.challengeConnectionSignIn) return true;

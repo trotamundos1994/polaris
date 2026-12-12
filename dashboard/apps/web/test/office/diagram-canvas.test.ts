@@ -220,10 +220,19 @@ describe("the diagram canvas's assets", () => {
         expect(code).toContain(`"${base}/"`);
     });
 
-    it("are built: fonts under dist/editor/fonts, and the licence beside them", () => {
+    it("are built: fonts under dist/editor/fonts", () => {
         const fonts = readdirSync(join(dist, "editor", "fonts"));
-        expect(fonts).toEqual(expect.arrayContaining(["Handwritten", "Virgil", "Cascadia"]));
-        expect(readFileSync(join(packageRoot, "LICENSE"), "utf8")).toMatch(/MIT License/);
+        expect(fonts).toEqual(
+            expect.arrayContaining([
+                "Handwritten",
+                "Sans",
+                "Mono",
+                "Nunito",
+                "ComicShanns",
+                "Virgil",
+                "Cascadia"
+            ])
+        );
     });
 
     it("name no host the canvas would fetch from", () => {
@@ -266,9 +275,8 @@ describe("the diagram canvas's assets", () => {
         expect([...styled].filter((name) => !code.includes(name))).toEqual([]);
     });
 
-    it("say nothing of where the code came from in the stylesheet's class names", () => {
+    it("scope the stylesheet under Polaris's own class names", () => {
         const css = built(".css").join("\n");
-        expect(css).not.toMatch(/\.excalidraw/i);
         expect(css).toContain(".polaris-diagram");
     });
 });

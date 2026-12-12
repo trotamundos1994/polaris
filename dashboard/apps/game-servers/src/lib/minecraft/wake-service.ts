@@ -7,11 +7,11 @@
  * makes people not use it - the players cannot start it, and the owner is not
  * always there.
  *
- * The router already sees the attempt. A Java client names the address it dialled
+ * The router already sees the attempt. A Java client names the address it dialed
  * in the handshake, in the clear, before it logs in, which is what lets one port
  * serve every server by name (`router-service.ts`). mc-router can be told to
  * report a connection to a backend that is down, and it reports it here: a POST
- * saying which name was dialled. Polaris decides what to do about it, so the
+ * saying which name was dialed. Polaris decides what to do about it, so the
  * router needs no Docker socket, no token and no authority of its own - it is
  * telling us somebody knocked.
  *
@@ -25,6 +25,7 @@
  * not keep waking an empty world.
  */
 
+import { heldByCopies } from "../duplicate-busy";
 import { prisma } from "@polaris/db";
 import { routesByHostname } from "@polaris/core";
 import { readSchedule, scheduleModeAt, wakesOnJoin, WOKEN_AT_KEY } from "./schedule";
@@ -51,7 +52,7 @@ export type WakeOutcome =
     | "failed";
 
 /**
- * The routed server a dialled name belongs to.
+ * The routed server a dialed name belongs to.
  *
  * Read the same way the routing table is built rather than by query, because
  * "routed" and the name itself live in the install's settings blob: this is one
@@ -74,7 +75,8 @@ async function serverNamed(hostname: string): Promise<{
         if (!routesByHostname(install.catalogId)) continue;
         const config = readInstallConfig(install.config);
         if (config.routed !== true) continue;
-        const named = typeof config.hostname === "string" ? config.hostname.trim().toLowerCase() : "";
+        const named =
+            typeof config.hostname === "string" ? config.hostname.trim().toLowerCase() : "";
         if (named !== name) continue;
         return {
             id: install.id,
@@ -92,6 +94,9 @@ export async function wakeForJoin(hostname: string, now: Date = new Date()): Pro
     const server = await serverNamed(hostname);
     if (!server) return "unknown";
     if (!wakesOnJoin(server.config)) return "refused";
+    // Held by a copy: its files are being read, and a player knocking does not
+    // change that.
+    if ((await heldByCopies().catch(() => new Set<string>())).has(server.id)) return "refused";
 
     // "Keep stopped" is the one window that means it, and a player knocking is not
     // a reason to overrule the person who wrote it. Sleep and no schedule at all
@@ -109,6 +114,8 @@ export async function wakeForJoin(hostname: string, now: Date = new Date()): Pro
         .then(() => true)
         .catch(() => false);
     if (!started) return "failed";
-    await patchInstallConfig(server.id, { [WOKEN_AT_KEY]: now.toISOString() }).catch(() => undefined);
+    await patchInstallConfig(server.id, { [WOKEN_AT_KEY]: now.toISOString() }).catch(
+        () => undefined
+    );
     return "started";
 }

@@ -8,6 +8,8 @@
  * plain lines everywhere else.
  */
 
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import * as inServer from "@polaris-app/game-servers/src/lib/minecraft/events/in-server";
 import type { ServerContainer } from "@polaris-app/game-servers/src/lib/minecraft/service";
@@ -41,12 +43,60 @@ describe("capabilities", () => {
         ).toEqual(new Set(["stash"]));
     });
 
+    it("counts the guard, which the plugin answers too", () => {
+        expect(
+            inServer.parseCaps('{"ok":true,"polaris":"0.4.0","caps":["respawn","guard"]}')
+        ).toEqual(new Set(["respawn", "guard"]));
+    });
+
+    it("counts the seasonal mobs, which a newer jar lists beside the season", () => {
+        expect(
+            inServer.parseCaps('{"ok":true,"polaris":"0.5.0","caps":["season","season-mobs"]}')
+        ).toEqual(new Set(["season", "season-mobs"]));
+    });
+
     it("is nothing on a server without the mod", () => {
         expect(inServer.parseCaps("Unknown or incomplete command, see below for error")).toEqual(
             new Set()
         );
         expect(inServer.parseCaps("")).toEqual(new Set());
         expect(inServer.parseCaps('{"ok":false}')).toEqual(new Set());
+    });
+
+    it("keeps every season capability a jar lists", () => {
+        const reply =
+            '{"ok":true,"polaris":"0.5.0+abc","caps":["season","season-mobs","season-halloween","season-winter","made-up"]}';
+        expect(inServer.parseCaps(reply)).toEqual(
+            new Set(["season", "season-mobs", "season-halloween", "season-winter"])
+        );
+    });
+
+    it("keeps every capability the mod and the plugin list", () => {
+        // A capability the jar lists but this side drops is a feature no
+        // server is ever told about, with nothing logged.
+        const source = (path: string) =>
+            readFileSync(join(__dirname, "../../../../resources/minecraft", path), "utf8");
+        const mod = /CAPS = \{([^}]*)\}/.exec(
+            source("polaris-neoforge/src/main/java/polaris/minecraft/EventCommands.java")
+        )![1]!;
+        const plugin = source("polaris-paper/src/main/java/polaris/minecraft/PolarisPlugin.java");
+        const listed = [
+            ...[...mod.matchAll(/"([^"]+)"/g)].map((match) => match[1]!),
+            ...[...plugin.matchAll(/caps\.add\("([^"]+)"\)/g)].map((match) => match[1]!)
+        ];
+        expect(listed).toContain("season-winter");
+        const reply = JSON.stringify({ ok: true, polaris: "0.6.0+abc", caps: listed });
+        expect([...inServer.parseCaps(reply)].sort()).toEqual([...new Set(listed)].sort());
+    });
+
+    it("tells a Polaris jar from another answer and from none", () => {
+        expect(inServer.readCaps(CAPS).answer).toBe("polaris");
+        expect(inServer.readCaps("Unknown or incomplete command, see below for error").answer).toBe(
+            "other"
+        );
+        expect(inServer.readCaps('{"ok":false}').answer).toBe("other");
+        expect(inServer.readCaps("").answer).toBe("none");
+        expect(inServer.readCaps(" \n ").answer).toBe("none");
     });
 
     it("asks once a minute per server, and never a Bedrock one", async () => {
@@ -141,6 +191,37 @@ describe("batches", () => {
         expect(said).toEqual(["polaris caps"]);
     });
 
+    it("starts the batch under the key it is given, so an arena can keep it", async () => {
+        const { server, sent } = fakeServer((command) =>
+            command === "polaris caps"
+                ? CAPS
+                : '{"ok":true,"key":"pbkept","done":true,"total":1,"ran":1,"failed":0}'
+        );
+        const key = inServer.batchKey();
+        expect(key).toMatch(/^pb[0-9a-z]+$/);
+        expect(inServer.batchKey()).not.toBe(key);
+        expect(
+            await inServer.build(server, ["say done"], undefined, async () => undefined, "pbkept")
+        ).toBe(true);
+        expect(sent[0]).toBe("data remove storage polaris:batch pbkept");
+    });
+
+    it("calls a kept batch off on a server with the mod, and asks nothing elsewhere", async () => {
+        const modded = fakeServer((command) =>
+            command === "polaris caps" ? CAPS : '{"ok":false,"key":"pbold","why":"unknown"}'
+        );
+        await inServer.cancelBatch(modded.server, "pbold");
+        expect(modded.said).toEqual(["polaris caps", "polaris batch cancel pbold"]);
+
+        const plain = fakeServer(() => "Unknown or incomplete command");
+        await inServer.cancelBatch(plain.server, "pbold");
+        expect(plain.said).toEqual(["polaris caps"]);
+
+        const odd = fakeServer(() => CAPS);
+        await inServer.cancelBatch(odd.server, "pb old; op me");
+        expect(odd.said).toEqual([]);
+    });
+
     it("falls back when the batch is not answered as the mod", async () => {
         const { server, sent } = fakeServer((command) =>
             command === "polaris caps" ? CAPS : "Unknown or incomplete command"
@@ -148,5 +229,18 @@ describe("batches", () => {
         const lines = ["fill 0 0 0 9 9 9 stone"];
         expect(await inServer.build(server, lines)).toBe(true);
         expect(sent.slice(-1)).toEqual(lines);
+    });
+});
+
+describe("the guard on an event's space", () => {
+    it("is one key a run, and marks its box low corner first, either way round", () => {
+        expect(inServer.guardKey("run-1")).toBe(inServer.guardKey("run-1"));
+        expect(inServer.guardKey("run-1")).not.toBe(inServer.guardKey("run-2"));
+        expect(inServer.guardKey("run-1")).toMatch(/^pg[0-9a-f]{24}$/);
+        const key = inServer.guardKey("run-1");
+        expect(inServer.guardSet(key, { x1: 20, y1: 160, z1: -5, x2: -10, y2: 150, z2: 9 })).toBe(
+            `polaris guard set ${key} -10 150 -5 20 160 9`
+        );
+        expect(inServer.guardClear(key)).toBe(`polaris guard clear ${key}`);
     });
 });

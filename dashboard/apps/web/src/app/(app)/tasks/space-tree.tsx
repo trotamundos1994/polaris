@@ -11,7 +11,7 @@
  * Three things make it a tool rather than a menu. Folders nest as deep as the
  * work does, so one space can hold a client, that client's projects, and each
  * project's lists. Everything is rearranged by dragging, reported to the server
- * as the neighbours a row landed between rather than an index, so two people
+ * as the neighbors a row landed between rather than an index, so two people
  * tidying at once cannot renumber each other. And every row renames in place -
  * F2, Enter, or a double click - because a rename that costs a dialog is a
  * rename nobody does, and stale names are how a tree stops being trusted.
@@ -27,7 +27,7 @@ import { runAction } from "@/lib/run-action";
 import { useTranslations } from "@/components/i18n/i18n-provider";
 import { avatarUrl } from "@/lib/avatar-url";
 import { Avatar, OrgAvatar } from "@/components/avatar";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { AccessDialog, type AccessTarget } from "./access-dialog";
 import { dropEdge, neighbours, type DropEdge } from "./drop-edge";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -62,11 +62,12 @@ import {
     DropdownMenuItem,
     DropdownMenuTrigger,
     Input,
-    MenuShortcut,
     Select,
     cn,
     keepFocusOnClose,
-    useDeferredFocus
+    useDeferredFocus,
+    ShortcutHint,
+    shortcutPressed
 } from "@polaris/ui";
 
 const COLLAPSED_KEY = "polaris.tasks.tree.collapsed";
@@ -111,7 +112,8 @@ interface RowAction {
      * live: "Rename (F2)" reads as the name of the action rather than as a key
      * to press, and it followed the label onto the hover button's tooltip, where
      * there is no key at all. Drawn against the right-hand edge of the menu, the
-     * way chat has always drawn one.
+     * way chat has always drawn one. The id of a shared shortcut, so the hint is
+     * whatever key the reader has for it.
      */
     readonly shortcut?: string;
 }
@@ -128,8 +130,10 @@ interface RowAction {
  * A list and a folder are named in a row that appears the moment the menu closes,
  * so the menu has to leave focus in that row rather than take it back.
  */
-/** The key that renames a row, drawn beside the menu item. A key, not a word. */
-const RENAME_SHORTCUT = "F2"; // i18n-ignore
+/** The shared shortcut that renames a row, drawn beside the menu item. */
+const RENAME_SHORTCUT = "general.rename";
+/** And the one that asks to delete it. */
+const DELETE_SHORTCUT = "general.delete";
 
 function CreateButton({ at, onPick }: { at: CreateAt; onPick: (kind: CreateKind) => void }) {
     const t = useTranslations("tasks");
@@ -142,7 +146,7 @@ function CreateButton({ at, onPick }: { at: CreateAt; onPick: (kind: CreateKind)
                     aria-label={t("tree.createIn", { name: at.name })}
                     title={t("tree.create")}
                     onClick={(event) => event.preventDefault()}
-                    className="rounded p-1 text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                    className="tap-target rounded p-1 text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
                 >
                     <Plus className="size-3.5" />
                 </button>
@@ -297,7 +301,7 @@ function TreeRow({
         <>
             {expander}
             {icon}
-            <span className="flex-1 truncate text-left">{label}</span>
+            <span className="flex-1 truncate text-start">{label}</span>
             {badge && <span className="text-[0.6875rem] opacity-70">{badge}</span>}
         </>
     );
@@ -345,7 +349,7 @@ function TreeRow({
                 else if (where !== null && where !== "into" && onDropAt) onDropAt(where);
             }}
             onKeyDown={(event) => {
-                if (event.key === "F2" && editable) {
+                if (editable && shortcutPressed(event, RENAME_SHORTCUT)) {
                     event.preventDefault();
                     onRenameStart();
                     return;
@@ -354,13 +358,15 @@ function TreeRow({
                 // deletion itself. The key is a faster way to reach the
                 // question, not a way to skip it.
                 //
-                // Backspace as well, which is the same key on a Mac laptop. The
-                // shortcut is drawn from the action rather than written here, so
+                // Backspace as well by default, which is the same key on a Mac
+                // laptop. The shortcut is drawn from the action rather than written here, so
                 // a row that offers no deletion advertises none: a menu that
                 // names a key nothing listens for is worse than a menu with no
                 // key on it at all.
-                if (event.key === "Delete" || event.key === "Backspace") {
-                    const removal = rowActions.find((action) => action.shortcut === "Del");
+                if (shortcutPressed(event, DELETE_SHORTCUT)) {
+                    const removal = rowActions.find(
+                        (action) => action.shortcut === DELETE_SHORTCUT
+                    );
                     if (!removal) return;
                     event.preventDefault();
                     removal.onSelect();
@@ -383,7 +389,7 @@ function TreeRow({
                 <span
                     aria-hidden
                     className={cn(
-                        "pointer-events-none absolute left-0 z-10 h-0.5 w-full rounded bg-primary",
+                        "pointer-events-none absolute start-0 z-10 h-0.5 w-full rounded bg-primary",
                         over === "before" ? "-top-px" : "-bottom-px"
                     )}
                 />
@@ -392,7 +398,7 @@ function TreeRow({
                 <ContextMenuTrigger asChild>
                     <div
                         className={cn(
-                            "group flex items-center gap-1.5 rounded-md pr-1 transition-colors",
+                            "group flex items-center gap-1.5 rounded-md pe-1 transition-colors",
                             over === "into" && "bg-primary/10 ring-1 ring-primary/40",
                             active ? "bg-muted" : "hover:bg-muted"
                         )}
@@ -433,7 +439,7 @@ function TreeRow({
                                                 event.preventDefault();
                                                 action.onSelect();
                                             }}
-                                            className="rounded p-1 text-muted-foreground hover:bg-background hover:text-foreground"
+                                            className="tap-target rounded p-1 text-muted-foreground hover:bg-background hover:text-foreground"
                                         >
                                             <action.Icon className="size-3.5" />
                                         </button>
@@ -455,9 +461,7 @@ function TreeRow({
                                 >
                                     <action.Icon className="size-3.5" />
                                     {action.label}
-                                    {action.shortcut ? (
-                                        <MenuShortcut>{action.shortcut}</MenuShortcut>
-                                    ) : null}
+                                    {action.shortcut ? <ShortcutHint id={action.shortcut} /> : null}
                                 </ContextMenuItem>
                             </span>
                         ))}
@@ -598,8 +602,38 @@ export function SpaceTree({
         );
     };
 
+    /** Open the new-space form, with the owners it can be filed under. */
+    const openNewSpace = useCallback(() => {
+        setNewSpace(true);
+        void (async () => {
+            const result = await runAction(() => actions.spaceOwnerOptionsAction(), setError);
+            setSpaceOrgs(result?.orgs ?? []);
+            setMe(result?.me ?? null);
+            // Start on the shelf that is open. Somebody
+            // working from a client's shelf who presses
+            // "new space" means one for that client, and
+            // defaulting to their own is how a company's
+            // work ends up somewhere nobody else can find.
+            setSpaceOwner(result?.scopeOrgId ?? "");
+        })();
+    }, []);
+
+    // "Do it myself" on the first-visit screen points here: the form it means is
+    // this one, so the address opens it rather than a page of its own.
+    const searchParams = useSearchParams();
+    const router = useRouter();
+    const asked = searchParams.get("new") === "space";
+    useEffect(() => {
+        if (!asked || !canManage || !canCreate) return;
+        openNewSpace();
+        router.replace(pathname, { scroll: false });
+    }, [asked, canManage, canCreate, openNewSpace, router, pathname]);
+
     return (
-        <nav aria-label={t("tree.spaces")} className="flex w-full flex-col gap-3 md:w-60 md:shrink-0">
+        <nav
+            aria-label={t("tree.spaces")}
+            className="flex w-full flex-col gap-3 md:w-60 md:shrink-0"
+        >
             <div className="flex items-center justify-between">
                 <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                     {t("tree.spaces")}
@@ -610,25 +644,10 @@ export function SpaceTree({
                         aria-label={t("tree.createSpace")}
                         title={t("tree.createSpace")}
                         onClick={() => {
-                            const opening = !newSpace;
-                            setNewSpace(opening);
-                            if (!opening) return;
-                            void (async () => {
-                                const result = await runAction(
-                                    () => actions.spaceOwnerOptionsAction(),
-                                    setError
-                                );
-                                setSpaceOrgs(result?.orgs ?? []);
-                                setMe(result?.me ?? null);
-                                // Start on the shelf that is open. Somebody
-                                // working from a client's shelf who presses
-                                // "new space" means one for that client, and
-                                // defaulting to their own is how a company's
-                                // work ends up somewhere nobody else can find.
-                                setSpaceOwner(result?.scopeOrgId ?? "");
-                            })();
+                            if (newSpace) setNewSpace(false);
+                            else openNewSpace();
                         }}
-                        className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        className="tap-target rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                         <Plus className="size-3.5" />
                     </button>
@@ -670,7 +689,9 @@ export function SpaceTree({
                                                     image: me ? avatarUrl(me.id) : null
                                                 }}
                                             />
-                                            <span className="truncate">{me?.name ?? t("tree.you")}</span>
+                                            <span className="truncate">
+                                                {me?.name ?? t("tree.you")}
+                                            </span>
                                         </span>
                                     )
                                 },
@@ -712,15 +733,16 @@ export function SpaceTree({
             )}
 
             {error && (
-                <p role="alert" className="rounded-md bg-danger-soft px-2 py-1.5 text-xs text-danger-ink">
+                <p
+                    role="alert"
+                    className="rounded-md bg-danger-soft px-2 py-1.5 text-xs text-danger-ink"
+                >
                     {error}
                 </p>
             )}
 
             {spaces.length === 0 && (
-                <p className="text-xs text-muted-foreground">
-                    {t("tree.empty")}
-                </p>
+                <p className="text-xs text-muted-foreground">{t("tree.empty")}</p>
             )}
 
             {spaces.map((space) => (
@@ -763,7 +785,11 @@ export function SpaceTree({
                 title={confirm?.kind === "list" ? t("tree.deleteList") : t("tree.deleteFolder")}
                 question={t.rich("deleteTask.question", {
                     name: confirm?.name ?? "",
-                    strong: (chunks) => <span key="name" className="font-medium text-foreground">{chunks}</span>
+                    strong: (chunks) => (
+                        <span key="name" className="font-medium text-foreground">
+                            {chunks}
+                        </span>
+                    )
                 })}
                 description={
                     confirm?.empty
@@ -772,7 +798,9 @@ export function SpaceTree({
                           ? t("tree.deleteFolderDescription")
                           : t("tree.deleteListDescription")
                 }
-                confirmLabel={confirm?.kind === "folder" ? t("tree.deleteFolder") : t("tree.deleteList")}
+                confirmLabel={
+                    confirm?.kind === "folder" ? t("tree.deleteFolder") : t("tree.deleteList")
+                }
                 onConfirm={async () => {
                     if (!confirm) return;
                     await run(() =>
@@ -947,7 +975,7 @@ function SpaceSection({
                               ? [
                                     {
                                         label: t("tree.deleteList"),
-                                        shortcut: "Del",
+                                        shortcut: DELETE_SHORTCUT,
                                         Icon: Trash2,
                                         danger: true,
                                         onSelect: () =>
@@ -1002,7 +1030,7 @@ function SpaceSection({
                 ? [
                       {
                           label: t("tree.deleteFolder"),
-                          shortcut: "Del",
+                          shortcut: DELETE_SHORTCUT,
                           Icon: Trash2,
                           danger: true,
                           onSelect: () =>
@@ -1067,7 +1095,7 @@ function SpaceSection({
                                 event.preventDefault();
                                 onToggle(folder.id);
                             }}
-                            className="-ml-1 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                            className="tap-target -ms-1 rounded p-0.5 text-muted-foreground hover:text-foreground"
                         >
                             {folderOpen ? (
                                 <ChevronDown className="size-3.5" />
@@ -1147,7 +1175,7 @@ function SpaceSection({
                     <div
                         className="flex items-center gap-1"
                         onKeyDown={(event) => {
-                            if (event.key === "F2" && spaceManageable) {
+                            if (spaceManageable && shortcutPressed(event, RENAME_SHORTCUT)) {
                                 event.preventDefault();
                                 onRenaming(`space:${space.id}`);
                             }
@@ -1157,9 +1185,11 @@ function SpaceSection({
                             type="button"
                             onClick={() => onToggle(space.id)}
                             aria-label={
-                                open ? t("tree.collapse", { name: space.name }) : t("tree.expand", { name: space.name })
+                                open
+                                    ? t("tree.collapse", { name: space.name })
+                                    : t("tree.expand", { name: space.name })
                             }
-                            className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                            className="tap-target rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                         >
                             {open ? (
                                 <ChevronDown className="size-3.5" />
@@ -1234,7 +1264,7 @@ function SpaceSection({
                                 <ContextMenuItem onSelect={() => onRenaming(`space:${space.id}`)}>
                                     <Pencil className="size-3.5" />
                                     {t("tree.renameAction")}
-                                    <MenuShortcut>{RENAME_SHORTCUT}</MenuShortcut>
+                                    <ShortcutHint id={RENAME_SHORTCUT} />
                                 </ContextMenuItem>
                                 <ContextMenuItem asChild>
                                     <Link href={`/tasks/s/${space.id}`}>
@@ -1250,7 +1280,7 @@ function SpaceSection({
 
             {open && (
                 <div
-                    className="ml-2 flex flex-col gap-0.5"
+                    className="ms-2 flex flex-col gap-0.5"
                     onDragOver={(event) => {
                         if (accepts(null) && !space.partial) event.preventDefault();
                     }}
@@ -1286,7 +1316,7 @@ function SpaceSection({
                                 aria-label={t("tree.addFolderTo", { name: space.name })}
                                 title={t("tree.addFolder")}
                                 onClick={() => onCreate("folder", spaceAt)}
-                                className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                className="tap-target rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                             >
                                 <FolderPlus className="size-3.5" />
                             </button>
@@ -1351,7 +1381,9 @@ function DraftRow({
                 ref={field}
                 value={value}
                 aria-label={draft.kind === "folder" ? t("tree.folderName") : t("tree.listName")}
-                placeholder={draft.kind === "folder" ? t("tree.folderNameHint") : t("tree.listNameHint")}
+                placeholder={
+                    draft.kind === "folder" ? t("tree.folderNameHint") : t("tree.listNameHint")
+                }
                 onChange={(event) => setValue(event.target.value)}
                 onBlur={() => void commit()}
                 onKeyDown={(event) => {

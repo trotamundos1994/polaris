@@ -9,11 +9,13 @@
  * silently missed by somebody who never opened this setting. The volume is the
  * other way round, kept on the account - see `notifications/sound-volume`.
  *
- * The tone is synthesised rather than shipped as an audio file: it is two short
+ * The tone is synthesized rather than shipped as an audio file: it is two short
  * notes, and generating them costs nothing to fetch and cannot arrive too late to
  * be heard.
  */
 
+import type { Season } from "@polaris/core";
+import { soundSeason } from "@/lib/sound-season";
 import {
     asSoundVolume,
     DEFAULT_SOUND_VOLUME,
@@ -145,7 +147,10 @@ export function onSoundVolumeChange(listener: () => void): () => void {
  * reflects the same alerts read on another device is not news here, and the
  * snapshot taken at first paint must not chime for everything already waiting.
  */
-export function hasNewArrival(seen: Set<string>, rows: Array<{ id: string; read: boolean; }>): boolean {
+export function hasNewArrival(
+    seen: Set<string>,
+    rows: Array<{ id: string; read: boolean }>
+): boolean {
     let arrived = false;
     for (const row of rows) {
         if (seen.has(row.id)) continue;
@@ -155,8 +160,62 @@ export function hasNewArrival(seen: Set<string>, rows: Array<{ id: string; read:
     return arrived;
 }
 
-/** A rising two-note chime. Silent rather than throwing when audio is unavailable. */
+/** One note of the chime: hertz, when it starts and how long it lasts, in seconds. */
+export type ChimeNote = readonly [frequency: number, at: number, seconds: number];
+
+/** The ordinary chime: two notes rising a fifth. */
+export const CHIME: readonly ChimeNote[] = [
+    [880, 0, 0.16],
+    [1318.51, 0.11, 0.24]
+];
+
+/**
+ * The chime recast for each season, for an account that asked for the seasonal
+ * sounds. The same length and level as the ordinary one - it means the same
+ * thing - in the notes the season's ring uses, so a season sounds like one pack
+ * rather than several. Every one rises, as the ordinary one does: news arriving
+ * never sounds like something ending.
+ */
+export const SEASONAL_CHIMES: Record<Season, readonly ChimeNote[]> = {
+    // A minor arpeggio climbing to the fifth: eerie, but it arrives rather than
+    // falls away - a falling figure is heard as a hang-up or a cancel.
+    halloween: [
+        [440, 0, 0.12],
+        [523.25, 0.08, 0.12],
+        [659.25, 0.16, 0.22]
+    ],
+    winter: [
+        [1174.66, 0, 0.12],
+        [1567.98, 0.08, 0.12],
+        [1975.53, 0.16, 0.2]
+    ],
+    newYear: [
+        [1046.5, 0, 0.1],
+        [1318.51, 0.07, 0.1],
+        [2093, 0.14, 0.22]
+    ],
+    lunarNewYear: [
+        [587.33, 0, 0.16],
+        [880, 0.11, 0.26]
+    ]
+};
+
+/** The chime in force: the season's where one is chosen, otherwise the ordinary one. */
+export function chimeFor(season: Season | null = soundSeason()): readonly ChimeNote[] {
+    return season ? SEASONAL_CHIMES[season] : CHIME;
+}
+
+/** A rising chime. Silent rather than throwing when audio is unavailable. */
 export function playNotificationSound(): void {
+    playChime(chimeFor());
+}
+
+/** One season's chime, or the ordinary one for null - what a preview plays. */
+export function playChimeOf(season: Season | null): void {
+    playChime(chimeFor(season));
+}
+
+function playChime(notes: readonly ChimeNote[]): void {
     const level = soundGain();
     // Silence is a volume somebody chose, not a tone to schedule: an
     // exponential ramp to zero throws.
@@ -166,12 +225,16 @@ export function playNotificationSound(): void {
         const audio = context;
         const ring = () => {
             const now = audio.currentTime;
-            note(audio, 880, now, 0.16, level);
-            note(audio, 1318.51, now + 0.11, 0.24, level);
+            for (const [frequency, at, seconds] of notes)
+                note(audio, frequency, now + at, seconds, level);
         };
         // A context created before the page was interacted with starts suspended,
         // and notes scheduled while it is are dropped, so it is resumed first.
-        if (audio.state === "suspended") void audio.resume().then(ring).catch(() => undefined);
+        if (audio.state === "suspended")
+            void audio
+                .resume()
+                .then(ring)
+                .catch(() => undefined);
         else ring();
     } catch {
         // No audio device, or a browser that will not start one. Nothing to recover.

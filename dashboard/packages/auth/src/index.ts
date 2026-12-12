@@ -16,7 +16,13 @@ export {
     type RequestAuth
 } from "./auth.js";
 export { seedDefaultRoles, getUserPermissions, userHasPermission, assignRole } from "./roles.js";
-export { provisionUser, hasAnyUser, setUserAdmin, type ProvisionInput } from "./provision.js";
+export {
+    provisionUser,
+    hasAnyUser,
+    setUserAdmin,
+    repairCredentialAccounts,
+    type ProvisionInput
+} from "./provision.js";
 export {
     updateUserProfile,
     changeUserPassword,
@@ -72,7 +78,20 @@ export {
     setConnectionSignInChallenge,
     setEmailLinkSignIn,
     emailLinkSignInAllowed,
+    advancedProtectionEnrolled,
+    advancedProtectionOwesKey,
+    securityProfileOwesKey,
+    securityProfileRequiresKey,
+    sessionOpenedWithPasskey,
+    setAdvancedProtection,
+    ADVANCED_PROTECTION_MIN_PASSKEYS,
+    removePasskeyAboveFloor,
+    type FlooredPasskeyRemoval,
+    polarLockdownOn,
+    setPolarLockdown,
     setUsernameSignIn,
+    setAutoPasskey,
+    emailForPhone,
     emailForUsername,
     setTwoFactorPreferences,
     setTotpUnclaimed,
@@ -91,6 +110,7 @@ export {
     setSecurityQuestions,
     clearSecurityQuestions,
     verifySecurityAnswers,
+    verifySecurityAnswersAnyOrder,
     resetUserPassword,
     updateSessionBinding,
     updateSignInRules,
@@ -103,6 +123,7 @@ export {
     noteSecondFactor,
     noteSignIn,
     noteSignInAuthorizer,
+    noteMovedSignIn,
     takeSignInRecord,
     type CollectedSignIn
 } from "./sign-in-record.js";
@@ -115,7 +136,40 @@ export {
     type DeviceExchange,
     type IssuedCookie
 } from "./device-login.js";
+export {
+    MAX_DEVICE_ACCOUNTS,
+    deviceAccountRoom,
+    enrollDeviceAccount,
+    listDeviceAccounts,
+    presentedSessionTokens,
+    signOutAllDeviceAccounts,
+    signOutDeviceAccount,
+    staleDeviceCookies,
+    switchDeviceAccount,
+    type DeviceAccount
+} from "./device-accounts.js";
 export { signInWithConnection, type ConnectionSignInResult } from "./connection-sign-in.js";
+export {
+    signInWithOpaque,
+    OPAQUE_SIGN_IN_PATH,
+    type OpaqueSignInResult
+} from "./opaque-sign-in.js";
+export {
+    SSO_ERROR_PATH,
+    SSO_REQUIRED_CODE,
+    SSO_SIGN_IN_PATH,
+    samlDomainPolicies
+} from "./saml-sso.js";
+export {
+    IdpConfigError,
+    manualIdpDetails,
+    readCertificate,
+    readIdpMetadata,
+    samlPluginConfig,
+    storedIdpDetails,
+    type IdpDetails,
+    type IdpProblem
+} from "./saml-config.js";
 export {
     verifyTotpForSession,
     twoFactorEnabled,
@@ -140,10 +194,15 @@ export {
 } from "./devices.js";
 export {
     getUserPhone,
-    setUserPhone,
+    listUserPhones,
+    addUserPhone,
     removeUserPhone,
+    promoteUserPhone,
+    MAX_USER_PHONES,
     issuePhoneCode,
     verifyPhoneCode,
+    PHONE_KEPT_ELSEWHERE,
+    type PhoneClaimOptions,
     type UserPhoneView
 } from "./phone.js";
 export { issueStepUpCode, verifyStepUpCode, discardStepUpCode } from "./step-up.js";
@@ -161,6 +220,7 @@ export {
     createApiKey,
     listApiKeys,
     revokeApiKey,
+    setApiKeyEnabled,
     updateApiKey,
     deleteApiKey,
     verifyApiKey,
@@ -182,6 +242,15 @@ export {
     detachPolicy,
     principalsOfUser,
     resolvePrincipalPolicyStatements,
+    syncPolicyTemplates,
     type PrincipalType,
     type PolicySummary
 } from "./policies.js";
+export { PROVEN_PASSWORD_LIFETIME_MS, withProvenPassword } from "./proven-password.js";
+export {
+    readAccountSecurityProfile,
+    readInstanceSecurityProfile,
+    securityProfileFor,
+    setAccountSecurityProfile,
+    spendOutlivedTrustedPass
+} from "./security-profile.js";

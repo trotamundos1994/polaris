@@ -16,17 +16,22 @@
  * and time out.
  */
 
+import { MAXIMIZED_DIALOG, useTerminalLayout } from "@/lib/use-terminal-layout";
 import Link from "next/link";
 import { HostDialog } from "./host-dialog";
 import { useRouter } from "next/navigation";
 import { runAction } from "@/lib/run-action";
+import { machineHref } from "@/lib/machines/machine-links";
 import { renameServerAction } from "./actions";
+import { useFindServer } from "./use-find-server";
+import { dropServerOptions } from "@/components/server-picker";
 import { useEffect, useRef, useState } from "react";
 import { QuickEnroll } from "./quick-enroll";
 import { ServerGroups } from "./server-groups";
 import { ENVIRONMENT_META, environmentWords } from "./environment-meta";
 import { useTranslations } from "@/components/i18n/i18n-provider";
-import { TerminalPanel } from "../deploy/terminal-panel";
+import { useDisplayFormat } from "@/components/display-format";
+import { ServerTerminals } from "./server-terminals";
 import { RemoveServerDialog } from "./remove-server-dialog";
 import { useLiveResource } from "@/components/use-live-resource";
 import type { RemoveServerResult } from "@/lib/server-removal-service";
@@ -35,6 +40,7 @@ import { EnvironmentDialog, type EnvironmentTarget } from "./environment-dialog"
 import {
     Copy,
     FolderOpen,
+    House,
     MapPin,
     Pencil,
     Server,
@@ -61,9 +67,13 @@ import {
     DialogTitle,
     Input,
     keepFocusOnClose,
-    MenuShortcut,
-    useDeferredFocus
+    useDeferredFocus,
+    ShortcutHint,
+    shortcutPressed,
+    rowClickIntent,
+    TagList
 } from "@polaris/ui";
+import { writeClipboardText } from "@polaris/ui/clipboard";
 
 /** How often reachability is re-checked. A server going down is worth noticing
  *  while the page is open, and each pass is one short-lived socket per server. */
@@ -110,13 +120,28 @@ export function ServersView({
 
     const nameOf = (server: ServerRow): string => renamed[server.id] ?? server.name;
 
+    function openRow(event: MouseEvent, id: string): void {
+        const href = `/apps/servers/${id}`;
+        const intent = rowClickIntent({
+            target: event.target instanceof Element ? event.target : null,
+            button: event.button,
+            metaKey: event.metaKey,
+            ctrlKey: event.ctrlKey,
+            shiftKey: event.shiftKey,
+            selection: window.getSelection()?.toString() ?? ""
+        });
+        if (intent === "open") router.push(href);
+        else if (intent === "new-tab") window.open(href, "_blank", "noopener");
+    }
+
     // F2 renames and Delete asks to remove, on the row pointed at or else the one
     // selected. Listened for on the document, so pointing is enough - but never
     // while somebody is typing, or while a dialog is in front of the table.
     useEffect(() => {
         function onKeyDown(event: KeyboardEvent): void {
-            if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-            if (event.key !== "F2" && event.key !== "Delete") return;
+            if (event.defaultPrevented) return;
+            const rename = shortcutPressed(event, "general.rename");
+            if (!rename && !shortcutPressed(event, "general.delete")) return;
             const target = event.target as HTMLElement | null;
             if (
                 target?.closest(
@@ -127,7 +152,7 @@ export function ServersView({
             }
             const row = servers.find((server) => server.id === (hovered.current ?? selected));
             if (!row) return;
-            if (event.key === "F2") {
+            if (rename) {
                 event.preventDefault();
                 setRenameError(null);
                 setRenaming(row.id);
@@ -170,6 +195,7 @@ export function ServersView({
             if (result?.error) setRenameError(result.error);
             return;
         }
+        dropServerOptions();
         router.refresh();
     }
 
@@ -226,7 +252,7 @@ export function ServersView({
                 {/* Six columns of address, status and auth do not compress into a phone,
                     so the table keeps its width and the wrapper scrolls instead. */}
                 <table className="w-full min-w-[46rem] text-sm">
-                    <thead className="bg-surface/60 text-left text-xs text-muted-foreground">
+                    <thead className="bg-surface/60 text-start text-xs text-muted-foreground">
                         <tr>
                             <th className="px-3 py-2 font-medium">{t("list.columns.server")}</th>
                             <th className="px-3 py-2 font-medium">{t("list.columns.address")}</th>
@@ -264,9 +290,30 @@ export function ServersView({
                                                     hovered.current = null;
                                             }}
                                             onFocus={() => setSelected(server.id)}
-                                            onClick={() => setSelected(server.id)}
+                                            // The whole row opens the server, as a game
+                                            // server's row does - not only its name,
+                                            // which stays the link a keyboard reaches.
+                                            // Its own buttons and menus keep their clicks.
+                                            onClick={(event) => {
+                                                setSelected(server.id);
+                                                if (renaming !== server.id)
+                                                    openRow(event.nativeEvent, server.id);
+                                            }}
+                                            onAuxClick={(event) => {
+                                                if (renaming !== server.id)
+                                                    openRow(event.nativeEvent, server.id);
+                                            }}
+                                            onKeyDown={(event) => {
+                                                if (
+                                                    event.key === "Enter" &&
+                                                    event.target === event.currentTarget
+                                                ) {
+                                                    event.preventDefault();
+                                                    router.push(`/apps/servers/${server.id}`);
+                                                }
+                                            }}
                                             className={cn(
-                                                "border-t border-border outline-none hover:bg-card-hover focus-visible:bg-card-hover",
+                                                "cursor-pointer border-t border-border outline-none hover:bg-card-hover focus-visible:bg-card-hover",
                                                 selected === server.id && "bg-muted"
                                             )}
                                         >
@@ -317,7 +364,7 @@ export function ServersView({
                                                 table already carries six, and a seventh is what makes
                                                 it unreadable on a laptop. */}
                                                     {server.os ? (
-                                                        <span className="ml-1.5 border-l border-border pl-1.5">
+                                                        <span className="ms-1.5 border-s border-border ps-1.5">
                                                             {server.os}
                                                         </span>
                                                     ) : null}
@@ -336,7 +383,7 @@ export function ServersView({
                                                 />
                                             </td>
                                             <td className="px-3 py-2">
-                                                <div className="flex flex-wrap items-center gap-1">
+                                                <TagList>
                                                     {server.authMethod ? (
                                                         <Badge variant="neutral">
                                                             {server.authMethod}
@@ -350,9 +397,11 @@ export function ServersView({
                                                 server can have granted, and a server that has it should
                                                 never be one anybody has to go and check. */}
                                                     {server.sudo ? (
-                                                        <Badge variant="warning">{t("list.root")}</Badge>
+                                                        <Badge variant="warning">
+                                                            {t("list.root")}
+                                                        </Badge>
                                                     ) : null}
-                                                </div>
+                                                </TagList>
                                             </td>
                                             <td className="px-3 py-2">
                                                 <div className="flex justify-end gap-1">
@@ -367,8 +416,14 @@ export function ServersView({
                                                                 size="icon"
                                                                 variant="ghost"
                                                                 disabled={down}
-                                                                aria-label={t("list.shellOn", { name: server.name })}
-                                                                title={down ? t("list.notAnsweringSsh") : t("list.shell")}
+                                                                aria-label={t("list.shellOn", {
+                                                                    name: server.name
+                                                                })}
+                                                                title={
+                                                                    down
+                                                                        ? t("list.notAnsweringSsh")
+                                                                        : t("list.shell")
+                                                                }
                                                                 onClick={() => setShell(server)}
                                                             >
                                                                 <SquareTerminal className="size-4" />
@@ -378,8 +433,12 @@ export function ServersView({
                                                                     size="icon"
                                                                     variant="ghost"
                                                                     disabled
-                                                                    aria-label={t("list.filesOn", { name: server.name })}
-                                                                    title={t("list.notAnsweringSsh")}
+                                                                    aria-label={t("list.filesOn", {
+                                                                        name: server.name
+                                                                    })}
+                                                                    title={t(
+                                                                        "list.notAnsweringSsh"
+                                                                    )}
                                                                 >
                                                                     <FolderOpen className="size-4" />
                                                                 </Button>
@@ -391,7 +450,10 @@ export function ServersView({
                                                                 >
                                                                     <Link
                                                                         href={`/drive?c=host:${server.hostId}`}
-                                                                        aria-label={t("list.filesOn", { name: server.name })}
+                                                                        aria-label={t(
+                                                                            "list.filesOn",
+                                                                            { name: server.name }
+                                                                        )}
                                                                         title={t("list.files")}
                                                                     >
                                                                         <FolderOpen className="size-4" />
@@ -414,8 +476,21 @@ export function ServersView({
                                                     ) : null}
                                                     <Button size="icon" variant="ghost" asChild>
                                                         <Link
+                                                            href={machineHref("server", server.id)}
+                                                            aria-label={t("list.placesOn", {
+                                                                name: server.name
+                                                            })}
+                                                            title={t("machines.openPlaces")}
+                                                        >
+                                                            <House className="size-4" />
+                                                        </Link>
+                                                    </Button>
+                                                    <Button size="icon" variant="ghost" asChild>
+                                                        <Link
                                                             href={`/apps/servers/${server.id}`}
-                                                            aria-label={t("list.open", { name: server.name })}
+                                                            aria-label={t("list.open", {
+                                                                name: server.name
+                                                            })}
                                                             title={t("list.detailsHint")}
                                                         >
                                                             <Settings2 className="size-4" />
@@ -431,8 +506,12 @@ export function ServersView({
                                                             variant="ghost"
                                                             aria-label={
                                                                 server.kind === "local"
-                                                                    ? t("list.stopReaching", { name: server.name })
-                                                                    : t("list.removeNamed", { name: server.name })
+                                                                    ? t("list.stopReaching", {
+                                                                          name: server.name
+                                                                      })
+                                                                    : t("list.removeNamed", {
+                                                                          name: server.name
+                                                                      })
                                                             }
                                                             title={
                                                                 server.kind === "local"
@@ -460,7 +539,8 @@ export function ServersView({
                                         <ContextMenuSeparator />
                                         <ContextMenuItem asChild>
                                             <Link href={`/apps/servers/${server.id}`}>
-                                                <Settings2 className="size-4" /> {t("list.openItem")}
+                                                <Settings2 className="size-4" />{" "}
+                                                {t("list.openItem")}
                                             </Link>
                                         </ContextMenuItem>
                                         {server.hostId ? (
@@ -469,9 +549,10 @@ export function ServersView({
                                                     disabled={down}
                                                     onSelect={() => setShell(server)}
                                                 >
-                                                    <SquareTerminal className="size-4" /> {t("list.shell")}
+                                                    <SquareTerminal className="size-4" />{" "}
+                                                    {t("list.shell")}
                                                     {down ? (
-                                                        <span className="ml-auto pl-3 text-xs">
+                                                        <span className="ms-auto ps-3 text-xs">
                                                             {t("list.notAnswering")}
                                                         </span>
                                                     ) : null}
@@ -480,8 +561,9 @@ export function ServersView({
                                                     // A disabled item takes no pointer
                                                     // events, so it says why itself.
                                                     <ContextMenuItem disabled>
-                                                        <FolderOpen className="size-4" /> {t("list.files")}
-                                                        <span className="ml-auto pl-3 text-xs">
+                                                        <FolderOpen className="size-4" />{" "}
+                                                        {t("list.files")}
+                                                        <span className="ms-auto ps-3 text-xs">
                                                             {t("list.notAnswering")}
                                                         </span>
                                                     </ContextMenuItem>
@@ -490,14 +572,16 @@ export function ServersView({
                                                         <Link
                                                             href={`/drive?c=host:${server.hostId}`}
                                                         >
-                                                            <FolderOpen className="size-4" /> {t("list.files")}
+                                                            <FolderOpen className="size-4" />{" "}
+                                                            {t("list.files")}
                                                         </Link>
                                                     </ContextMenuItem>
                                                 )}
                                             </>
                                         ) : server.kind === "local" ? (
                                             <ContextMenuItem onSelect={() => setEnrollLocal(true)}>
-                                                <SquareTerminal className="size-4" /> {t("list.enable")}
+                                                <SquareTerminal className="size-4" />{" "}
+                                                {t("list.enable")}
                                             </ContextMenuItem>
                                         ) : null}
                                         <ContextMenuSeparator />
@@ -508,11 +592,11 @@ export function ServersView({
                                             }}
                                         >
                                             <Pencil className="size-4" /> {t("list.rename")}
-                                            <MenuShortcut>F2</MenuShortcut>{/* i18n-ignore key name */}
+                                            <ShortcutHint id="general.rename" />
                                         </ContextMenuItem>
                                         <ContextMenuItem
                                             onSelect={() =>
-                                                void navigator.clipboard?.writeText(address)
+                                                void writeClipboardText(address)
                                             }
                                         >
                                             <Copy className="size-4" /> {t("list.copyAddress")}
@@ -533,8 +617,10 @@ export function ServersView({
                                                     }
                                                 >
                                                     <Trash2 className="size-4" />
-                                                    {server.kind === "local" ? t("list.giveUpLogin") : t("list.remove")}
-                                                    <MenuShortcut>{t("list.deleteKey")}</MenuShortcut>
+                                                    {server.kind === "local"
+                                                        ? t("list.giveUpLogin")
+                                                        : t("list.remove")}
+                                                    <ShortcutHint id="general.delete" />
                                                 </ContextMenuItem>
                                             </>
                                         ) : null}
@@ -547,9 +633,7 @@ export function ServersView({
             </div>
 
             {remotes.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
-                    {t("list.empty")}
-                </p>
+                <p className="text-xs text-muted-foreground">{t("list.empty")}</p>
             ) : null}
 
             <EnvironmentDialog target={target} onClose={() => setTarget(null)} />
@@ -559,6 +643,7 @@ export function ServersView({
                 onClose={() => setRemoving(null)}
                 onRemoved={(result) => {
                     setOutcome(result);
+                    dropServerOptions();
                     router.refresh();
                 }}
             />
@@ -680,18 +765,29 @@ function RenameField({
  *  the machine answering the request, so it is stated rather than probed. */
 function StatusCell({ kind, status }: { kind: ServerRow["kind"]; status: ServerStatus | null }) {
     const t = useTranslations("servers");
+    const format = useDisplayFormat();
     if (kind === "local") return <Badge variant="success">{t("status.up")}</Badge>;
-    if (!status) return <span className="text-xs text-muted-foreground">{t("status.checking")}</span>;
+    if (!status)
+        return <span className="text-xs text-muted-foreground">{t("status.checking")}</span>;
     if (status.state === "down") {
+        const label = status.downSince
+            ? t("status.downSince", { since: format.dateTime(status.downSince) })
+            : t("status.noAnswer");
         return (
-            <Badge variant="danger" title={status.detail ?? undefined}>
-                {t("status.noAnswer")}
+            <Badge
+                variant="danger"
+                className="max-w-full min-w-0 truncate"
+                title={status.detail ? `${label} - ${status.detail}` : label}
+            >
+                {label}
             </Badge>
         );
     }
     return (
         <Badge variant="success">
-            {status.latencyMs === null ? t("status.up") : t("status.latency", { ms: status.latencyMs })}
+            {status.latencyMs === null
+                ? t("status.up")
+                : t("status.latency", { ms: status.latencyMs })}
         </Badge>
     );
 }
@@ -706,6 +802,8 @@ function StatusCell({ kind, status }: { kind: ServerRow["kind"]; status: ServerS
  */
 function ShellDialog({ server, onClose }: { server: ServerRow | null; onClose: () => void }) {
     const t = useTranslations("servers");
+    const findServer = useFindServer();
+    const terminalLayout = useTerminalLayout();
     const [asRoot, setAsRoot] = useState(false);
 
     // A different server may not offer root at all; starting each one as the login
@@ -716,7 +814,7 @@ function ShellDialog({ server, onClose }: { server: ServerRow | null; onClose: (
 
     return (
         <Dialog open={server !== null} onOpenChange={(next) => !next && onClose()}>
-            <DialogContent className="max-w-3xl">
+            <DialogContent className={terminalLayout.layout.maximized ? MAXIMIZED_DIALOG : "max-w-3xl"}>
                 <DialogHeader>
                     <DialogTitle className="flex items-center gap-2">
                         {server?.name}
@@ -738,16 +836,23 @@ function ShellDialog({ server, onClose }: { server: ServerRow | null; onClose: (
                             variant="ghost"
                             onClick={() => setAsRoot((current) => !current)}
                         >
-                            {asRoot ? t("shell.backTo", { login: server.detail }) : t("shell.openAsRoot")}
+                            {asRoot
+                                ? t("shell.backTo", { login: server.detail })
+                                : t("shell.openAsRoot")}
                         </Button>
                     </DialogFooter>
                 ) : null}
 
                 {server ? (
-                    <TerminalPanel
+                    <ServerTerminals
                         key={asRoot ? "root" : "login"}
-                        target={{ kind: "host", hostId: server.hostId ?? server.id, asRoot }}
-                        label={`${asRoot ? "root" : server.detail}@${server.address}`}
+                        hostId={server.hostId ?? server.id}
+                        asRoot={asRoot}
+                        login={server.detail}
+                        address={server.address}
+                        machine={server.name}
+                        maximize={{ on: terminalLayout.layout.maximized, set: (on) => terminalLayout.change({ maximized: on }) }}
+                        findServer={() => findServer(server.hostId ?? server.id)}
                     />
                 ) : null}
             </DialogContent>

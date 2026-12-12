@@ -15,8 +15,11 @@ let locale = "en-US";
 
 vi.mock("@polaris/app-host/client", () => ({
     hostUi: {
-        i18nProvider: { useLocale: () => locale },
+        i18nProvider: { useClient: () => "browser", useLocale: () => locale },
         confirmDialog: { useConfirm: () => [async () => true, null] },
+        copyButton: {
+            CopyButton: ({ label }: { label?: string }) => <button aria-label={label} />
+        },
         displayFormat: {
             useDisplayFormat: () => ({ dateTime: (at: number) => new Date(at).toISOString() })
         },
@@ -87,10 +90,41 @@ vi.mock("@polaris-app/game-servers/src/screens/installed/events-actions", () => 
         retried.push(input.id);
         return { view: { ...view, stashFailures: [] }, outcome: "done" };
     },
-    dismissStashAction: async () => ({ view: { ...view, stashFailures: [] } })
+    dismissStashAction: async () => ({ view: { ...view, stashFailures: [] } }),
+    retryArenaAction: async (input: { id: string }) => {
+        retriedArenas.push(input.id);
+        return { view: { ...view, arenaRemains: [] }, outcome: "cleared" };
+    },
+    dismissArenaAction: async () => ({ view: { ...view, arenaRemains: [] } }),
+    forceJoinAction: async (input: { who: string; players?: string[] }) => {
+        forcedAsks.push(input);
+        return {
+            view: { ...view, run: { ...joinable, forced: [{ name: "Ben", byName: "Op", at: 0 }] } },
+            brought: 1,
+            offline: []
+        };
+    }
 }));
 
+const forcedAsks: { who: string; players?: string[] }[] = [];
+const joinable = {
+    presetId: "pk",
+    name: "Parkour race",
+    kind: "parkour",
+    phase: "countdown",
+    startsAt: Date.now() + 60_000,
+    endsAt: Date.now() + 360_000,
+    trigger: "manual",
+    cancelling: false,
+    standings: [],
+    takesForced: true,
+    inEvent: ["Ana"],
+    forced: [],
+    online: ["Ana", "Ben", "Cy"]
+};
+
 const retried: string[] = [];
+const retriedArenas: string[] = [];
 
 const { MinecraftEvents } = await import(
     "@polaris-app/game-servers/src/screens/installed/minecraft-events"
@@ -200,6 +234,30 @@ describe("the Events tab", () => {
         retried.length = 0;
     });
 
+    it("names where an arena's leftover blocks are, and takes it down again from there", async () => {
+        render(<MinecraftEvents installedAppId="00000000-0000-4000-8000-000000000001" canManage />);
+        answerRead({
+            view: {
+                ...view,
+                arenaRemains: [
+                    {
+                        id: "run-7",
+                        kind: "hide-and-seek",
+                        box: { x1: -40, y1: 96, z1: 12, x2: 30, y2: 130, z2: 80 },
+                        count: 9
+                    }
+                ]
+            }
+        });
+        await waitFor(() => expect(screen.getByText("Blocks left behind by events")).toBeTruthy());
+        expect(screen.getByText(/between -40 96 12 and 30 130 80 - 9 blocks left/)).toBeTruthy();
+        expect(screen.getByLabelText("Copy the corners")).toBeTruthy();
+        fireEvent.click(screen.getByLabelText("Take it down again"));
+        await waitFor(() => expect(retriedArenas).toEqual(["run-7"]));
+        await waitFor(() => expect(screen.getByText("That space is empty now.")).toBeTruthy());
+        expect(screen.queryByText("Blocks left behind by events")).toBeNull();
+    });
+
     it("does not offer to run an event with fewer on the server than it needs, and says why", async () => {
         const build = catalog.newPreset("build-battle", "build");
         render(<MinecraftEvents installedAppId="00000000-0000-4000-8000-000000000001" canManage />);
@@ -292,6 +350,31 @@ describe("the Events tab", () => {
         expect(screen.getByText("Prizes - everybody: 8 experience bottle.")).toBeTruthy();
     });
 
+    it("brings the chosen players into the event on now, offering only who is not in", async () => {
+        render(<MinecraftEvents installedAppId="00000000-0000-4000-8000-000000000001" canManage />);
+        answerRead({ view: { ...view, run: joinable } });
+        fireEvent.click(await screen.findByRole("button", { name: "Bring players in" }));
+        // Ana is in already: not offered.
+        expect(screen.queryByText("Ana")).toBeNull();
+        expect(screen.getByText("Everybody on the server (2)")).toBeTruthy();
+        // Nobody chosen yet: nothing to confirm.
+        expect(
+            screen.getByRole("button", { name: "Bring players in" }).hasAttribute("disabled")
+        ).toBe(true);
+        fireEvent.click(screen.getByLabelText("Ben"));
+        fireEvent.click(screen.getByRole("button", { name: "Bring 1 player in" }));
+        await waitFor(() =>
+            expect(forcedAsks).toEqual([
+                {
+                    installedAppId: "00000000-0000-4000-8000-000000000001",
+                    who: "chosen",
+                    players: ["Ben"]
+                }
+            ])
+        );
+        expect(await screen.findByText("Ben, by Op")).toBeTruthy();
+    });
+
     it("draws its sections before the server answers", () => {
         render(<MinecraftEvents installedAppId="00000000-0000-4000-8000-000000000001" canManage />);
         expect(screen.getByText("Now")).toBeTruthy();
@@ -354,10 +437,10 @@ describe("the Events tab", () => {
         await waitFor(() =>
             expect(screen.getAllByText("Give it a name").length).toBeGreaterThan(0)
         );
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
         fireEvent.change(name, { target: { value: "Friday fishing" } });
         await waitFor(() =>
-            expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false)
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
         );
     });
 
@@ -425,7 +508,7 @@ describe("the treasure hunt, gathering, rare catch and experience boost", () => 
                 screen.getAllByText("Give something for kills, ores or both").length
             ).toBeGreaterThan(0)
         );
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
     });
 
     it("says beside the field when a hunt's treasure is too far out, and asks no number of chests", async () => {
@@ -438,7 +521,7 @@ describe("the treasure hunt, gathering, rare catch and experience boost", () => 
             target: { value: "2000" }
         });
         await waitFor(() => expect(screen.getAllByText("At most 1000").length).toBeGreaterThan(0));
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
     });
 });
 
@@ -460,9 +543,9 @@ describe("setting up a horde defense", () => {
         expect(waves.value).toBe("5");
         fireEvent.change(waves, { target: { value: "12" } });
         expect(screen.getAllByText("At most 10 waves").length).toBeGreaterThan(0);
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
         fireEvent.change(waves, { target: { value: "7" } });
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false);
     });
 
     it("lets Done save a new event as it opens, before anything is changed", () => {
@@ -477,7 +560,7 @@ describe("setting up a horde defense", () => {
                 onSave={(next) => saved.push(next)}
             />
         );
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false);
         fireEvent.click(screen.getByText("Done"));
         expect(saved).toEqual([preset]);
     });
@@ -491,7 +574,7 @@ describe("setting up a horde defense", () => {
                 onSave={() => undefined}
             />
         );
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
     });
 });
 
@@ -633,7 +716,7 @@ describe("setting up a meteor shower", () => {
         expect(count.value).toBe("10");
         fireEvent.change(count, { target: { value: "40" } });
         expect(screen.getAllByText("At most 30").length).toBeGreaterThan(0);
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
     });
 });
 
@@ -656,15 +739,23 @@ describe("the parkour and spleef editors", () => {
         expect(screen.getByText("Difficulty")).toBeTruthy();
         fireEvent.change(jumps, { target: { value: "5" } });
         await waitFor(() => expect(screen.getAllByText("At least 10").length).toBeGreaterThan(0));
-        expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(true);
         fireEvent.change(jumps, { target: { value: "35" } });
         await waitFor(() =>
-            expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false)
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
         );
-        // Both shapes on; the last one left cannot be switched off.
+        // Every shape on; the last one left cannot be switched off.
         const tower = screen.getByLabelText("A tower climbed round and round") as HTMLButtonElement;
         expect(tower.getAttribute("aria-checked")).toBe("true");
-        fireEvent.click(screen.getByLabelText("Rows climbing back and forth"));
+        for (const label of [
+            "Rows climbing back and forth",
+            "One long line",
+            "A snake winding on",
+            "A spiral winding out"
+        ]) {
+            expect(tower.disabled).toBe(false);
+            fireEvent.click(screen.getByLabelText(label));
+        }
         expect(tower.disabled).toBe(true);
         fireEvent.click(screen.getByText("Done"));
         const options = (saved[0] as { options: { jumps: number; shapes: string[] } }).options;
@@ -729,7 +820,7 @@ describe("the TNT run, ice boat race and dropper editors", () => {
         await waitFor(() => expect(screen.getAllByText("At most 4").length).toBeGreaterThan(0));
         fireEvent.change(field(/^Floors(?! to)/), { target: { value: "4" } });
         await waitFor(() =>
-            expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false)
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
         );
         fireEvent.click(screen.getByText("Done"));
         expect(saved.at(-1)!.options).toMatchObject({ layers: 4, size: 9, height: 30 });
@@ -741,10 +832,25 @@ describe("the TNT run, ice boat race and dropper editors", () => {
         expect(field(/^Laps/).value).toBe("2");
         fireEvent.change(field(/^Laps/), { target: { value: "3" } });
         await waitFor(() =>
-            expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false)
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
         );
         fireEvent.click(screen.getByText("Done"));
         expect(saved.at(-1)!.options).toMatchObject({ laps: 3, height: 30 });
+    });
+
+    it("saves a downhill boat race's finish height, gentle by default, between 25 and 40", async () => {
+        const saved: Preset[] = [];
+        edit(catalog.newPreset("downhill-race", "down"), saved);
+        expect(screen.getByLabelText("Slope").textContent).toContain("Gentle");
+        expect(field(/^Height \(blocks\)/).value).toBe("30");
+        fireEvent.change(field(/^Height \(blocks\)/), { target: { value: "41" } });
+        await waitFor(() => expect(screen.getAllByText("At most 40").length).toBeGreaterThan(0));
+        fireEvent.change(field(/^Height \(blocks\)/), { target: { value: "35" } });
+        await waitFor(() =>
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
+        );
+        fireEvent.click(screen.getByText("Done"));
+        expect(saved.at(-1)!.options).toMatchObject({ steepness: "gentle", height: 35 });
     });
 
     it("saves a dropper's floors, and holds them between five and twenty", async () => {
@@ -755,7 +861,7 @@ describe("the TNT run, ice boat race and dropper editors", () => {
         await waitFor(() => expect(screen.getAllByText("At most 20").length).toBeGreaterThan(0));
         fireEvent.change(field(/^Floors to fall through/), { target: { value: "15" } });
         await waitFor(() =>
-            expect((screen.getByText("Done") as HTMLButtonElement).disabled).toBe(false)
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
         );
         fireEvent.click(screen.getByText("Done"));
         expect(saved.at(-1)!.options).toMatchObject({ levels: 15, difficulty: "medium" });
@@ -769,7 +875,8 @@ describe("the TNT run, ice boat race and dropper editors", () => {
                 presets: [
                     catalog.newPreset("tnt-run", "tnt"),
                     catalog.newPreset("boat-race", "boats"),
-                    catalog.newPreset("dropper", "drop")
+                    catalog.newPreset("dropper", "drop"),
+                    catalog.newPreset("downhill-race", "down")
                 ]
             }
         };
@@ -785,6 +892,9 @@ describe("the TNT run, ice boat race and dropper editors", () => {
         fireEvent.click(screen.getByLabelText("What Dropper is"));
         expect(screen.getByText(/A shaft of 10 floors, medium/)).toBeTruthy();
         expect(screen.getByText(/Played under Slow Falling/)).toBeTruthy();
+        fireEvent.click(screen.getByLabelText("What Downhill boat race is"));
+        expect(screen.getByText(/drops a block every 14 blocks/)).toBeTruthy();
+        expect(screen.getByText(/Every racer starts with a boat at the top/)).toBeTruthy();
     });
 });
 
@@ -802,7 +912,7 @@ describe("the editor of an event players join", () => {
             />
         );
     };
-    const done = () => screen.getByText("Done") as HTMLButtonElement;
+    const done = () => screen.getByRole("button", { name: "Done" }) as HTMLButtonElement;
 
     it("asks a build battle of your own themes for one, and takes them one a line", async () => {
         const saved: catalog.EventPreset[] = [];
@@ -825,19 +935,56 @@ describe("the editor of an event players join", () => {
         ]);
     });
 
-    it("holds a duel's hearts between one and six", async () => {
+    it("asks nothing about hearts for a duel: a player is out by dying", async () => {
         const saved: catalog.EventPreset[] = [];
         await edit(catalog.newPreset("team-duel", "duel"), saved);
-        expect(screen.getByText(/sent back to their side, healed/)).toBeTruthy();
-        const hearts = screen
-            .getAllByDisplayValue("3")
-            .find((input) => input.getAttribute("max") === "6")!;
-        fireEvent.change(hearts, { target: { value: "9" } });
-        await waitFor(() => expect(done().disabled).toBe(true));
-        fireEvent.change(hearts, { target: { value: "2" } });
+        expect(screen.queryByText(/sent back to their side/)).toBeNull();
+        expect(
+            screen.queryAllByRole("spinbutton").some((input) => input.getAttribute("max") === "6")
+        ).toBe(false);
+        expect(catalog.newPreset("team-duel", "duel").options).not.toHaveProperty("downHearts");
+    });
+
+    it("saves an impostor game's settings, and never fewer than four players", async () => {
+        const saved: catalog.EventPreset[] = [];
+        await edit(catalog.newPreset("impostor", "imp"), saved);
+        const field = (label: RegExp) => screen.getByLabelText(label) as HTMLInputElement;
+        expect(field(/^Impostors/).value).toBe("1");
+        expect(field(/^Between kills/).value).toBe("30");
+        expect(field(/^Minimum player count/).value).toBe("4");
+        expect(field(/^Minimum player count/).min).toBe("4");
+        fireEvent.change(field(/^Minimum player count/), { target: { value: "3" } });
+        await waitFor(() => expect(screen.getAllByText("At least 4").length).toBeGreaterThan(0));
+        expect(done().disabled).toBe(true);
+        fireEvent.change(field(/^Minimum player count/), { target: { value: "6" } });
+        fireEvent.change(field(/^Impostors/), { target: { value: "4" } });
+        await waitFor(() => expect(screen.getAllByText("At most 3").length).toBeGreaterThan(0));
+        fireEvent.change(field(/^Impostors/), { target: { value: "2" } });
+        fireEvent.click(screen.getByLabelText(/^Say whether who was voted out/));
         await waitFor(() => expect(done().disabled).toBe(false));
         fireEvent.click(done());
-        expect((saved[0]?.options as catalog.EventOptions<"team-duel">).downHearts).toBe(2);
+        expect(saved.at(-1)).toMatchObject({ minPlayers: 6 });
+        expect(saved.at(-1)!.options).toEqual({
+            ...catalog.newPreset("impostor", "imp").options,
+            impostors: 2,
+            confirmEjects: false
+        });
+    });
+    it("saves a tug of war's rope length, and holds it between six and sixteen", async () => {
+        const saved: catalog.EventPreset[] = [];
+        await edit(catalog.newPreset("tug-of-war", "tug"), saved);
+        const field = (label: RegExp) => screen.getByLabelText(label) as HTMLInputElement;
+        expect(field(/^Rope length/).value).toBe("10");
+        fireEvent.change(field(/^Rope length/), { target: { value: "20" } });
+        await waitFor(() => expect(screen.getAllByText("At most 16").length).toBeGreaterThan(0));
+        expect(done().disabled).toBe(true);
+        fireEvent.change(field(/^Rope length/), { target: { value: "12" } });
+        await waitFor(() => expect(done().disabled).toBe(false));
+        fireEvent.click(done());
+        expect(saved.at(-1)!.options).toEqual({
+            ...catalog.newPreset("tug-of-war", "tug").options,
+            ropeLength: 12
+        });
     });
 });
 
@@ -852,7 +999,7 @@ describe("the editor in Spanish", () => {
                 onSave={() => undefined}
             />
         );
-        expect(screen.getByText("Fuera a (corazones)")).toBeTruthy();
+        expect(screen.getByText("El mismo para todos, y se retira al final.")).toBeTruthy();
         expect(
             screen.getByText("Se cancela si se apuntan menos durante la cuenta atrás.")
         ).toBeTruthy();
@@ -905,5 +1052,52 @@ describe("the editor in Spanish", () => {
             value: "treasure",
             label: "Tesoro enterrado"
         });
+    });
+});
+
+describe("the glass bridge editor", () => {
+    type Preset = ReturnType<typeof catalog.newPreset>;
+    const edit = (preset: Preset, saved: Preset[]) =>
+        render(
+            <EventEditor
+                preset={preset}
+                open
+                onOpenChange={() => undefined}
+                onSave={(next) => saved.push(next)}
+            />
+        );
+    const field = (label: RegExp) => screen.getByLabelText(label) as HTMLInputElement;
+
+    it("saves its rows between six and twenty, everybody at once by default", async () => {
+        const saved: Preset[] = [];
+        edit(catalog.newPreset("glass-bridge", "glass"), saved);
+        expect(screen.getByLabelText("How it is crossed").textContent).toContain(
+            "Everybody at once"
+        );
+        expect(screen.queryByLabelText(/^Time for each row/)).toBeNull();
+        expect(field(/^Rows of glass/).value).toBe("12");
+        fireEvent.change(field(/^Rows of glass/), { target: { value: "21" } });
+        await waitFor(() => expect(screen.getAllByText("At most 20").length).toBeGreaterThan(0));
+        fireEvent.change(field(/^Rows of glass/), { target: { value: "8" } });
+        await waitFor(() =>
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
+        );
+        fireEvent.click(screen.getByText("Done"));
+        expect(saved.at(-1)!.options).toMatchObject({ mode: "free", steps: 8, turnSeconds: 20 });
+    });
+
+    it("asks for the time each row takes only when played in turns", async () => {
+        const saved: Preset[] = [];
+        const preset = catalog.newPreset("glass-bridge", "glass");
+        edit({ ...preset, options: { ...preset.options, mode: "turns" } } as Preset, saved);
+        expect(field(/^Time for each row/).value).toBe("20");
+        fireEvent.change(field(/^Time for each row/), { target: { value: "5" } });
+        await waitFor(() => expect(screen.getAllByText("At least 10").length).toBeGreaterThan(0));
+        fireEvent.change(field(/^Time for each row/), { target: { value: "30" } });
+        await waitFor(() =>
+            expect((screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled).toBe(false)
+        );
+        fireEvent.click(screen.getByText("Done"));
+        expect(saved.at(-1)!.options).toMatchObject({ mode: "turns", turnSeconds: 30 });
     });
 });

@@ -4,7 +4,7 @@
  * One remembered device, opened.
  *
  * The list can say a device is remembered and offer to stop remembering it, and
- * that is the wrong place to stop: the thing somebody does after recognising a
+ * that is the wrong place to stop: the thing somebody does after recognizing a
  * device they no longer have is find out what it can still reach. That answer is
  * spread across the session table (once per name the deployment answers on) and
  * the passkey card on another page, and none of those rows say which device they
@@ -18,7 +18,7 @@
  * says so rather than letting the grouping read as a fact.
  */
 
-import { useRouter } from "next/navigation";
+import { useStepUpGate } from "@/components/use-step-up-gate";
 import { signOut } from "@/lib/auth-client";
 import { useConfirm } from "@/components/confirm-dialog";
 import { RelativeTime } from "@/components/relative-time";
@@ -32,27 +32,28 @@ import type { SessionView, TrustedDeviceDetail, TrustedDeviceRow } from "@/lib/s
 import {
     Badge,
     Button,
+    cn,
     Dialog,
     DialogContent,
     DialogDescription,
     DialogHeader,
     DialogTitle,
+    settingType,
     Skeleton
 } from "@polaris/ui";
 import {
     forgetTrustedDeviceAction,
-    noteSignOutAction,
     revokeSessionAction,
-    signOutTrustedDeviceAction,
-    trustedDeviceAction
+    signOutTrustedDeviceAction
 } from "./actions";
+import * as polls from "../account-polls";
 
 /** One fact about the device, as a row of the summary. */
 function Fact({ label, children }: { label: string; children: ReactNode }) {
     return (
         <div className="flex items-start justify-between gap-3 border-t border-border py-1.5 first:border-t-0">
             <span className="shrink-0 text-muted-foreground">{label}</span>
-            <span className="min-w-0 text-right">{children}</span>
+            <span className="min-w-0 text-end">{children}</span>
         </div>
     );
 }
@@ -67,10 +68,10 @@ export function DeviceDialog({
     /** Something was ended, so the page behind this has to be re-read. */
     onChanged: () => void;
 }) {
-    const router = useRouter();
     const format = useDisplayFormat();
     const t = useTranslations("accountSecurity");
     const [confirm, confirmElement] = useConfirm();
+    const gate = useStepUpGate("device-security");
     const [detail, setDetail] = useState<TrustedDeviceDetail | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -81,7 +82,7 @@ export function DeviceDialog({
         let active = true;
         setDetail(null);
         setError(null);
-        void trustedDeviceAction(deviceId).then((result) => {
+        void polls.trustedDevice(deviceId).then((result) => {
             if (!active) return;
             if (!result.detail) {
                 setError(result.error ?? t("sessions.device.couldNotOpen"));
@@ -97,28 +98,31 @@ export function DeviceDialog({
     /** Ending the session this page is being read from means dropping the cookie
      *  too, not only the row behind it. */
     async function leaveHere() {
-        await signOut();
-        router.push("/oauth/login");
-        router.refresh();
+        const refused = await signOut();
+        if (refused) setError(refused);
     }
 
     async function signOutSession(session: SessionView) {
         if (session.current) {
-            // Only on this path. Signing the whole device out goes through
-            // revokeDeviceSessions, which reports the batch it ended itself.
-            await noteSignOutAction().catch(() => undefined);
+            // signOut records this one leaving. Signing the whole device out
+            // goes through revokeDeviceSessions, which reports the batch it
+            // ended itself - the session is gone by the time signOut runs there,
+            // so nothing is recorded twice.
             await leaveHere();
             return;
         }
         setBusy(true);
-        const result = await revokeSessionAction(session.id);
+        const result = await gate.run(() => revokeSessionAction(session.id));
         setBusy(false);
+        if (!result) return;
         if (result.error) {
             setError(result.error);
             return;
         }
         setDetail((current) =>
-            current ? { ...current, sessions: current.sessions.filter((row) => row.id !== session.id) } : current
+            current
+                ? { ...current, sessions: current.sessions.filter((row) => row.id !== session.id) }
+                : current
         );
         onChanged();
     }
@@ -136,8 +140,9 @@ export function DeviceDialog({
         });
         if (!ok) return;
         setBusy(true);
-        const result = await signOutTrustedDeviceAction(detail.device.id);
+        const result = await gate.run(() => signOutTrustedDeviceAction(detail.device.id));
         setBusy(false);
+        if (!result) return;
         if (result.error) {
             setError(result.error);
             return;
@@ -177,24 +182,30 @@ export function DeviceDialog({
                     <DialogHeader>
                         <DialogTitle className="flex flex-wrap items-center gap-2">
                             {device?.device ?? t("sessions.device.fallbackTitle")}
-                            {device?.current ? <Badge variant="primary">{t("sessions.trusted.thisDevice")}</Badge> : null}
+                            {device?.current ? (
+                                <Badge variant="primary">{t("sessions.trusted.thisDevice")}</Badge>
+                            ) : null}
                         </DialogTitle>
                         <DialogDescription>
                             {device
-                                ? t("sessions.device.until", { date: format.date(device.expiresAt) })
+                                ? t("sessions.device.until", {
+                                      date: format.date(device.expiresAt)
+                                  })
                                 : t("sessions.device.untilUnknown")}
                         </DialogDescription>
                     </DialogHeader>
 
-                    {error ? <p className="mb-3 text-sm text-danger">{error}</p> : null}
+                    {error ? <p className={cn(settingType.error, "mb-3")}>{error}</p> : null}
 
                     {device ? (
                         <div className="flex flex-col gap-4">
-                            <div className="rounded-lg border border-border px-3 py-1 text-sm">
+                            <div className={cn(settingType.body, "rounded-lg border border-border px-3 py-1")}>
                                 <Fact label={t("sessions.trusted.columns.address")}>
                                     <DeviceAddress address={device} />
                                 </Fact>
-                                <Fact label={t("sessions.trusted.columns.domain")}>{device.host ?? t("passkeys.notRecorded")}</Fact>
+                                <Fact label={t("sessions.trusted.columns.domain")}>
+                                    {device.host ?? t("passkeys.notRecorded")}
+                                </Fact>
                                 <Fact label={t("sessions.trusted.columns.remembered")}>
                                     {device.rememberedAt ? (
                                         <RelativeTime iso={device.rememberedAt} />
@@ -203,7 +214,11 @@ export function DeviceDialog({
                                     )}
                                 </Fact>
                                 <Fact label={t("passkeys.columns.lastUsed")}>
-                                    {device.lastSeenAt ? <RelativeTime iso={device.lastSeenAt} /> : t("passkeys.notRecorded")}
+                                    {device.lastSeenAt ? (
+                                        <RelativeTime iso={device.lastSeenAt} />
+                                    ) : (
+                                        t("passkeys.notRecorded")
+                                    )}
                                 </Fact>
                                 <Fact label={t("sessions.trusted.columns.until")}>
                                     <RelativeTime iso={device.expiresAt} tense="future" />
@@ -218,15 +233,19 @@ export function DeviceDialog({
                             ) : null}
 
                             {detail && !detail.identified ? (
-                                <p className="text-sm text-muted-foreground">{t("sessions.device.unidentified")}</p>
+                                <p className={cn(settingType.body, "text-muted-foreground")}>
+                                    {t("sessions.device.unidentified")}
+                                </p>
                             ) : null}
 
                             {detail?.identified ? (
                                 <>
                                     <section className="flex flex-col gap-2">
                                         <div>
-                                            <h3 className="text-sm font-medium">{t("sessions.device.signedIn")}</h3>
-                                            <p className="text-xs text-muted-foreground">
+                                            <h3 className="text-sm font-medium">
+                                                {t("sessions.device.signedIn")}
+                                            </h3>
+                                            <p className={settingType.hint}>
                                                 {t("sessions.device.signedInHint")}
                                             </p>
                                         </div>
@@ -241,13 +260,15 @@ export function DeviceDialog({
 
                                     <section className="flex flex-col gap-2">
                                         <div>
-                                            <h3 className="text-sm font-medium">{t("passkeys.title")}</h3>
-                                            <p className="text-xs text-muted-foreground">
+                                            <h3 className="text-sm font-medium">
+                                                {t("passkeys.title")}
+                                            </h3>
+                                            <p className={settingType.hint}>
                                                 {t("sessions.device.passkeysHint")}
                                             </p>
                                         </div>
                                         {detail.passkeys.length === 0 ? (
-                                            <p className="rounded-lg border border-border px-3 py-4 text-center text-sm text-muted-foreground">
+                                            <p className={cn(settingType.body, "rounded-lg border border-border px-3 py-4 text-center text-muted-foreground")}>
                                                 {t("sessions.device.noPasskeys")}
                                             </p>
                                         ) : (
@@ -259,13 +280,19 @@ export function DeviceDialog({
                                                     >
                                                         <div className="flex min-w-0 items-center gap-2">
                                                             <KeyRound className="size-4 shrink-0 text-muted-foreground" />
-                                                            <span className="truncate text-sm">{passkey.name}</span>
+                                                            <span className={cn(settingType.body, "truncate")}>
+                                                                {passkey.name}
+                                                            </span>
                                                             <code className="shrink-0 rounded bg-muted px-1 text-xs text-muted-foreground">
                                                                 {passkey.host}
                                                             </code>
                                                         </div>
-                                                        <span className="shrink-0 text-xs text-muted-foreground">
-                                                            {t("sessions.device.added", { date: format.date(passkey.addedAt) })}
+                                                        <span className={cn(settingType.hint, "min-w-0 max-w-full shrink-0 truncate")} title={t("sessions.device.added", {
+                                                                date: format.date(passkey.addedAt)
+                                                            })}>
+                                                            {t("sessions.device.added", {
+                                                                date: format.date(passkey.addedAt)
+                                                            })}
                                                         </span>
                                                     </li>
                                                 ))}
@@ -286,7 +313,11 @@ export function DeviceDialog({
                                         {t("sessions.device.signOutEverywhere")}
                                     </Button>
                                 ) : null}
-                                <Button variant="danger" disabled={busy} onClick={() => void forget()}>
+                                <Button
+                                    variant="danger"
+                                    disabled={busy}
+                                    onClick={() => void forget()}
+                                >
                                     <ShieldOff className="size-4" />
                                     {t("sessions.device.forget")}
                                 </Button>
@@ -296,6 +327,7 @@ export function DeviceDialog({
                 </DialogContent>
             </Dialog>
             {confirmElement}
+            {gate.dialog}
         </>
     );
 }

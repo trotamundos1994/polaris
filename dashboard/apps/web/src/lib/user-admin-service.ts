@@ -14,16 +14,30 @@
  */
 
 import { recordAudit } from "@/lib/audit-service";
-import { prisma, VISIBLE_USER } from "@polaris/db";
+import { z } from "zod";
+import { prisma, VISIBLE_USER, type Prisma } from "@polaris/db";
+import {
+    after,
+    decodeCursor,
+    MAX_PAGE,
+    pageOf,
+    pageSize,
+    type Page
+} from "@/lib/pagination/cursor";
+import { DIRECTORY_FILTERS, type DirectoryFilter } from "@/lib/user-directory-filters";
+import { like } from "@/lib/rich-text/mention-service";
 import { discardAvatars } from "@/lib/avatar-service";
 import { discardPersonalDrive } from "@/lib/personal-drive";
 import { revokeSessionsRefusedByRules } from "@/lib/session-guard";
 import { parseStringList, type AccessRulesInput } from "@polaris/core";
 import { notifySessionsClosed } from "@/lib/notifications/session-events";
-import { revokeCliSession, revokeCliSessions } from "@/lib/cli/sessions";
+import { revokeDeviceSession, revokeAllDeviceSessions } from "@/lib/device-sessions/sessions";
 import { revokeExtensionSessions } from "@/lib/extension/sessions";
+import { endTerminalSessions } from "@/lib/terminal-sessions";
 import { markPrincipalsMoved, updateEnforcedRules, type AccessGroupView } from "@polaris/auth";
 import { readerWords } from "@/lib/i18n/reader-words";
+import { refreshVpnAccessLater } from "@/lib/vpn/refresh";
+import { forgetPrincipal, sweepOrphanGrants } from "@/lib/access/forget";
 
 /** One person, as the directory lists them. */
 export interface DirectoryUser {
@@ -75,7 +89,8 @@ const DIRECTORY_SELECT = {
     banReason: true,
     bannedUntil: true,
     emailVerified: true,
-    phone: { select: { phone: true, verifiedAt: true } },
+    // The primary number, the one the directory shows and an administrator marks.
+    phones: { select: { phone: true, verifiedAt: true }, orderBy: { primary: "desc" }, take: 1 },
     twoFactorEnabled: true,
     createdAt: true,
     roles: { select: { role: { select: { name: true } } } },
@@ -91,9 +106,16 @@ const DIRECTORY_SELECT = {
     }
 } as const;
 
-/** The rows the list reads, and the shape the mapper below is written against. */
-function readDirectoryRows() {
-    return prisma.user.findMany({ orderBy: { createdAt: "asc" }, select: DIRECTORY_SELECT });
+/** The rows the list reads, and the shape the mapper below is written against.
+ *  Oldest first, the id breaking ties, which is also the order a page resumes
+ *  in - see `pagination/cursor`. */
+function readDirectoryRows(where: Prisma.UserWhereInput = {}, take?: number) {
+    return prisma.user.findMany({
+        where,
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        select: DIRECTORY_SELECT,
+        ...(take === undefined ? {} : { take })
+    });
 }
 
 type DirectoryRow = Awaited<ReturnType<typeof readDirectoryRows>>[number];
@@ -112,8 +134,8 @@ function toDirectoryUser(row: DirectoryRow): DirectoryUser {
         bannedAt: row.bannedAt?.toISOString() ?? null,
         bannedUntil: row.bannedUntil?.toISOString() ?? null,
         emailVerified: row.emailVerified,
-        phone: row.phone?.phone ?? null,
-        phoneVerified: row.phone?.verifiedAt !== null && row.phone?.verifiedAt !== undefined,
+        phone: row.phones[0]?.phone ?? null,
+        phoneVerified: Boolean(row.phones[0]?.verifiedAt),
         twoFactorEnabled: row.twoFactorEnabled,
         roles: row.roles.map((entry) => entry.role.name),
         groups: row.groups.map((entry) => entry.group.name),
@@ -130,9 +152,84 @@ function toDirectoryUser(row: DirectoryRow): DirectoryUser {
     };
 }
 
-/** Everyone, with what the directory needs to describe them. */
-export async function listUserDirectory(): Promise<DirectoryUser[]> {
-    return (await readDirectoryRows()).map(toDirectoryUser);
+export const directoryQuerySchema = z.object({
+    cursor: z.string().max(200).nullish(),
+    query: z.string().trim().max(200).default(""),
+    filter: z.enum(DIRECTORY_FILTERS).default("all"),
+    limit: z.number().int().min(1).max(MAX_PAGE).optional()
+});
+
+export type DirectoryQuery = z.input<typeof directoryQuerySchema>;
+
+/** How many people a page of the directory holds. Enough to fill a tall screen
+ *  twice, so the next page is asked for well before anybody reaches the end. */
+export const DIRECTORY_PAGE = 50;
+
+/** A limit an administrator imposed, which a stored empty list is not - the
+ *  columns default to "[]" and are written back that way when cleared. */
+const NO_LIST = "[]";
+
+/** What a cut and a search mean, as a query - so the database narrows the
+ *  directory rather than the page, and a page is always full. */
+function directoryWhere(filter: DirectoryFilter, query: string): Prisma.UserWhereInput {
+    const where: Prisma.UserWhereInput[] = [];
+    if (filter === "admins") where.push({ isAdmin: true });
+    if (filter === "banned") where.push({ bannedAt: { not: null } });
+    if (filter === "limited")
+        where.push({
+            OR: [
+                { accessGroupBindings: { some: { enforced: true } } },
+                {
+                    security: {
+                        is: {
+                            OR: [
+                                { adminCidrs: { not: NO_LIST } },
+                                { adminCountries: { not: NO_LIST } },
+                                { adminContinents: { not: NO_LIST } }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+    const needle = query.trim();
+    if (needle) {
+        const contains = like(needle);
+        where.push({
+            OR: [
+                { name: contains },
+                { email: contains },
+                { username: contains },
+                { company: contains },
+                { roles: { some: { role: { name: contains } } } },
+                { groups: { some: { group: { name: contains } } } }
+            ]
+        });
+    }
+    return where.length === 0 ? {} : { AND: where };
+}
+
+/**
+ * One page of the directory, narrowed by a cut and a search, and where the next
+ * one starts.
+ *
+ * Narrowed in the database: the directory used to read every account there is
+ * and filter them on screen, which is a page that grows with the instance until
+ * it is the slowest thing in it.
+ */
+export async function listUserDirectoryPage(
+    input: DirectoryQuery = {}
+): Promise<Page<DirectoryUser>> {
+    const parsed = directoryQuerySchema.parse(input);
+    const size = pageSize(parsed.limit, DIRECTORY_PAGE);
+    const keyset = decodeCursor(parsed.cursor);
+    const filtered = directoryWhere(parsed.filter, parsed.query);
+    const rows = await readDirectoryRows(
+        keyset ? { AND: [filtered, after("createdAt", keyset)] } : filtered,
+        size + 1
+    );
+    const page = pageOf(rows, size, (row) => ({ at: row.createdAt, id: row.id }));
+    return { items: page.items.map(toDirectoryUser), next: page.next };
 }
 
 /** One account, described exactly as the directory describes it. Null when there
@@ -185,9 +282,27 @@ async function wouldStrandInstance(userId: string): Promise<boolean> {
 async function dropSessions(userId: string): Promise<number> {
     const { count } = await prisma.session.deleteMany({ where: { userId } });
     const extensions = await revokeExtensionSessions(userId);
-    const terminals = await revokeCliSessions(userId);
+    const terminals = await revokeAllDeviceSessions(userId);
+    // The shells it has open on servers and containers, which no sign-in check
+    // reaches once they are attached (VULN-0038).
+    await endTerminalSessions(userId);
     await markPrincipalsMoved([userId]);
+    // Their sealed-chat devices and key requests leave with them (`device-handover.ts`).
+    await import("@/lib/chat/e2ee/device-handover").then((handover) => handover.sessionsEnded(userId)).catch(() => undefined);
     return count + extensions + terminals;
+}
+
+/** End the agent sessions working for somebody being banned. Loaded on demand:
+ *  the session machinery is heavy and nothing else here needs it. A failure is
+ *  logged rather than undoing the ban - their tokens are refused on every call
+ *  anyway, from the ban itself. */
+async function endAgentSessions(userId: string): Promise<void> {
+    try {
+        const { endSessionsOf } = await import("@/lib/agents/session-queue");
+        await endSessionsOf(userId);
+    } catch (error) {
+        console.error("polaris: could not end a banned user's agent sessions", error);
+    }
 }
 
 /** The longest a suspension can run before it is simply a ban. A year, so a
@@ -231,6 +346,12 @@ export async function banUser(
     });
     // Immediate, rather than only on their next sign-in.
     await dropSessions(userId);
+    // Their agent sessions too: a running one holds a token that acted on
+    // `/api/mcp` as them. Only here, not in every sign-out-everywhere, because
+    // ending somebody's running work is what a ban means and a sign-out is not.
+    await endAgentSessions(userId);
+    // And their devices off the VPN, which a session ending does not reach.
+    refreshVpnAccessLater();
     await recordAudit({
         actorId,
         action: until ? "user.suspend" : "user.ban",
@@ -296,6 +417,8 @@ export async function setAdminAccess(
             return { error: (await readerWords("api"))("refusals.users.lastAdmin") };
     }
     await prisma.user.update({ where: { id: userId }, data: { isAdmin } });
+    // Administrators reach every device on the VPN; its policy names them.
+    refreshVpnAccessLater();
     await recordAudit({
         actorId,
         action: isAdmin ? "user.promote" : "user.demote",
@@ -332,13 +455,15 @@ export async function setContactVerified(
     if (what === "email") {
         await prisma.user.update({ where: { id: userId }, data: { emailVerified: verified } });
     } else {
-        const phone = await prisma.userPhone.findUnique({
+        // The primary: the number codes go to and the directory shows.
+        const phone = await prisma.userPhone.findFirst({
             where: { userId },
-            select: { phone: true }
+            select: { id: true },
+            orderBy: [{ primary: "desc" }, { createdAt: "asc" }]
         });
         if (!phone) return { error: (await readerWords("api"))("refusals.users.noNumber") };
         await prisma.userPhone.update({
-            where: { userId },
+            where: { id: phone.id },
             // The code goes with it either way. One that is still outstanding
             // would let somebody finish a proof that has just been made
             // meaningless, and one left behind after a number is un-verified is
@@ -371,6 +496,7 @@ export async function setUserRole(
         prisma.userRole.deleteMany({ where: { userId } }),
         prisma.userRole.create({ data: { userId, roleId: role.id } })
     ]);
+    refreshVpnAccessLater();
     // Their sessions stay: changing somebody's role is not a reason to sign them out.
     // Only what the role reaches is re-decided, and this is what carries that to the
     // guards already serving them.
@@ -458,6 +584,7 @@ export async function revokeSessionForUser(
     sessionId: string
 ): Promise<{ error?: string }> {
     const result = await prisma.session.deleteMany({ where: { id: sessionId, userId } });
+    if (result.count > 0) await import("@/lib/chat/e2ee/device-handover").then((handover) => handover.sessionsEnded(userId)).catch(() => undefined);
     if (result.count === 0)
         return { error: (await readerWords("api"))("refusals.users.sessionEnded") };
     await recordAudit({
@@ -477,12 +604,12 @@ export async function revokeSessionForUser(
 
 /** End one of somebody's command-line sign-ins - the same safety valve as
  *  ending one of their sessions, and told to them the same way. */
-export async function revokeCliSessionForUser(
+export async function revokeDeviceSessionForUser(
     actorId: string,
     userId: string,
     keyId: string
 ): Promise<{ error?: string }> {
-    if (!(await revokeCliSession(userId, keyId))) {
+    if (!(await revokeDeviceSession(userId, keyId))) {
         return { error: (await readerWords("api"))("refusals.users.sessionEnded") };
     }
     await recordAudit({
@@ -523,7 +650,13 @@ export async function deleteUser(actorId: string, userId: string): Promise<{ err
     // that is away is named in the log rather than allowed to refuse a deletion.
     const driveLeft = await discardPersonalDrive(userId);
     if (driveLeft) leftBehind.push(driveLeft);
+    await (await import("@/lib/cloud-servers-host")).handOverOrgCloudAccounts(userId);
     await prisma.user.delete({ where: { id: userId } });
+    // What was lent to them, and what they had lent of everything that went
+    // with the account by cascade: neither is a foreign key.
+    await forgetPrincipal("user", userId);
+    await sweepOrphanGrants();
+    refreshVpnAccessLater();
     await recordAudit({
         actorId,
         action: "user.delete",

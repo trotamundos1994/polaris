@@ -45,6 +45,9 @@
         "search": "Buscar por nombre",
         "searchLabel": "Buscar documentos",
         "sortLabel": "Cómo ordenarlos",
+        "layoutLabel": "Ver como",
+        "layoutGrid": "Vista en cuadrícula",
+        "layoutList": "Lista",
         "unstarred": "Desmarcado",
         "starred": "Marcado",
         "archived": "Archivado",
@@ -110,7 +113,9 @@
     "docEditor": {
         "opening": "Abriendo",
         "saving": "Guardando",
-        "thatDidNotSaveYour": "No se guardó. Tu trabajo sigue en pantalla - revisa tu conexión."
+        "thatDidNotSaveYour": "No se guardó. Tu trabajo sigue en pantalla - revisa tu conexión.",
+        "offline": "Guardado en este dispositivo. Se envía al volver Polaris.",
+        "retry": "Reintentar"
     },
     "export": {
         "thatCouldNotBeMade": "No se pudo generar. Vuelve a intentarlo en un momento.",
@@ -158,6 +163,7 @@
         "checkedOn": "Comprobado el {date}"
     },
     "links": {
+        "openings": "Cuántas aperturas",
         "theLinkIsOnYour": "El enlace está en tu portapapeles.",
         "copyItFromTheBox": "Cópialo del cuadro de arriba.",
         "thatLinkCouldNotBe": "No se pudo crear el enlace.",
@@ -172,9 +178,6 @@
         "copyItNowItIs": "Cópialo ahora. No se vuelve a mostrar solo, aunque puedes pedirlo.",
         "copy": "Copiar",
         "whatItLetsThemDo": "Qué les deja hacer",
-        "askForAPassword": "Pedir contraseña",
-        "whatTheyWillHaveTo": "Lo que tendrán que escribir",
-        "stopWorkingOnOptional": "Deja de funcionar el (opcional)",
         "whatItIsForOnly": "Para qué es (solo lo ves tú)",
         "theDesignReviewWithAcme": "La revisión de diseño con Acme",
         "cancel": "Cancelar",
@@ -223,7 +226,276 @@
         "duplicateSlide": "Duplicar",
         "present": "Presentar",
         "presenting": "Presentando",
-        "stopPresenting": "Dejar de presentar"
+        "stopPresenting": "Dejar de presentar",
+        "undo": "Deshacer cambio",
+        "redo": "Rehacer cambio",
+        "duplicateBox": "Duplicar",
+        "deleteBox": "Borrar",
+        "shortcuts": "Atajos de teclado",
+        "clickToAddText": "Haz clic para escribir",
+        "canvas": "Diapositiva {number}",
+        "resize": "Cambiar tamaño",
+        "counter": "{at} de {total}",
+        "newSlide": "Nueva",
+        "deleteSlide": "Borrar",
+        "moveUp": "Subir",
+        "moveDown": "Bajar",
+        "slideMenu": "Opciones",
+        "slideNumber": "Diapositiva {number}",
+        "slideList": "Diapositivas",
+        "presentOptions": "Otras formas de presentar",
+        "fromStart": "Desde el principio",
+        "fromHere": "Desde esta",
+        "previous": "Anterior",
+        "next": "Siguiente",
+        "exitFullScreen": "Salir de pantalla completa",
+        "fullScreen": "Pantalla completa",
+        "endOfShow": "Fin de la presentación",
+        "endHint": "Haz clic o pulsa una tecla para salir.",
+        "lineEnd": "Arrastra este extremo",
+        "shapes": {
+            "rect": "Rectángulo",
+            "rounded": "Rectángulo redondeado",
+            "ellipse": "Óvalo",
+            "triangle": "Triángulo",
+            "diamond": "Rombo",
+            "arrowRight": "Flecha derecha",
+            "line": "Línea",
+            "arrow": "Flecha"
+        },
+        "image": {
+            "insert": "Imagen",
+            "name": "Imagen",
+            "notAPicture": "Ese archivo no es una imagen.",
+            "tooLarge": "Esa imagen es demasiado grande para una diapositiva.",
+            "unreadable": "No se ha podido leer esa imagen."
+        },
+        "format": {
+            "fontSize": "Tamaño",
+            "smaller": "Reducir la fuente",
+            "bigger": "Aumentar la fuente",
+            "bold": "Negrita",
+            "italic": "Cursiva",
+            "underline": "Subrayado",
+            "textColor": "Color",
+            "automatic": "Automático",
+            "align": "Alinear",
+            "aligns": {
+                "left": "Izquierda",
+                "center": "Centro",
+                "right": "Derecha"
+            },
+            "valign": "Alinear vertical",
+            "valigns": {
+                "top": "Arriba",
+                "middle": "En medio",
+                "bottom": "Abajo"
+            },
+            "bulletList": "Lista con viñetas",
+            "numberedList": "Lista numerada",
+            "fill": "Relleno",
+            "noFill": "Transparente",
+            "border": "Color del borde",
+            "noBorder": "Sin borde",
+            "borderWeight": "Grosor del borde",
+            "lineColor": "Color de línea",
+            "lineWeight": "Grosor de línea",
+            "points": "{points} pt",
+            "arrange": "Organizar",
+            "arranges": {
+                "front": "Traer al frente",
+                "forward": "Traer adelante",
+                "backward": "Enviar atrás",
+                "back": "Enviar al fondo"
+            },
+            "font": "Fuente",
+            "themeFont": "Del tema",
+            "alignBoxes": "Alinear objetos",
+            "alignBoxesTo": {
+                "left": "Izquierda",
+                "center": "Centro",
+                "right": "Derecha",
+                "top": "Arriba",
+                "middle": "En medio",
+                "bottom": "Abajo"
+            },
+            "distributeAcross": "Distribuir en horizontal",
+            "distributeDown": "Distribuir en vertical",
+            "group": "Agrupar",
+            "ungroup": "Desagrupar"
+        },
+        "notes": {
+            "title": "Notas del orador",
+            "placeholder": "Haz clic para añadir notas"
+        },
+        "presenter": {
+            "title": "Vista de orador",
+            "elapsed": "Tiempo desde el inicio",
+            "pause": "Pausar el reloj",
+            "resume": "Reanudar el reloj",
+            "reset": "Reiniciar el reloj",
+            "openAudience": "Abrir ventana del público",
+            "showAudience": "Ver ventana del público",
+            "current": "En pantalla",
+            "nextUp": "Después",
+            "smallerNotes": "Reducir notas",
+            "largerNotes": "Ampliar notas",
+            "noNotes": "Esta diapositiva no tiene notas del orador."
+        },
+        "audience": {
+            "title": "Vista del público"
+        },
+        "clickToAddTitle": "Clic para añadir título",
+        "clickToAddSubtitle": "Clic para añadir subtítulo",
+        "design": {
+            "background": "Fondo",
+            "themeBackground": "Fondo del tema",
+            "everySlide": "Aplicar a todas",
+            "layout": "Diseño",
+            "newSlideLayout": "Elegir diseño",
+            "theme": "Tema",
+            "headingFont": "Fuente títulos",
+            "bodyFont": "Fuente texto"
+        },
+        "layouts": {
+            "title": "Portada",
+            "titleBody": "Título y cuerpo",
+            "twoColumns": "Dos columnas",
+            "section": "Título de sección",
+            "titleOnly": "Solo título",
+            "blank": "Vacía"
+        },
+        "themes": {
+            "light": "Claro",
+            "dark": "Oscuro",
+            "paper": "Papel",
+            "ocean": "Océano",
+            "forest": "Bosque",
+            "sunset": "Atardecer",
+            "typewriter": "Mecanografía"
+        },
+        "table": {
+            "insert": "Tabla",
+            "name": "Tabla",
+            "size": "Tamaño",
+            "sizeOf": "{cols} x {rows}",
+            "rowsAndColumns": "Filas y columnas",
+            "rowAbove": "Insertar fila arriba",
+            "rowBelow": "Insertar fila abajo",
+            "columnLeft": "Columna a la izquierda",
+            "columnRight": "Columna a la derecha",
+            "deleteRow": "Eliminar fila",
+            "deleteColumn": "Eliminar columna",
+            "headerRow": "Encabezado",
+            "bandedRows": "Filas alternas",
+            "headerColor": "Relleno del encabezado",
+            "columnWidth": "Arrastra para ajustar la columna"
+        },
+        "chart": {
+            "insert": "Gráfico",
+            "name": "Gráfico",
+            "kind": "Tipo de gráfico",
+            "kinds": {
+                "column": "Columnas",
+                "bar": "Barras",
+                "line": "Líneas",
+                "area": "Área",
+                "pie": "Tarta"
+            },
+            "editData": "Editar datos",
+            "legend": "Leyenda",
+            "labels": "Etiquetas",
+            "dataTitle": "Datos del gráfico",
+            "dataHint": "Escribe los números del gráfico. Cada columna es una serie y cada fila, una categoría.",
+            "category": "Categoría",
+            "categoryN": "Categoría {number}",
+            "seriesN": "Serie {number}",
+            "seriesName": "Nombre de la serie {number}",
+            "categoryName": "Nombre de la categoría {number}",
+            "valueOf": "{series} en {category}",
+            "addSeries": "Serie",
+            "addCategory": "Categoría",
+            "removeSeries": "Quitar serie",
+            "removeCategory": "Quitar categoría",
+            "notANumber": "Escribe un número, como 12 o 4,5.",
+            "fixTheNumbers": "Hay valores que aún no son números. Corrígelos para ver el gráfico.",
+            "pieFirstSeries": "Un gráfico circular solo muestra la primera serie.",
+            "other": "Otros",
+            "cancel": "Cancelar",
+            "save": "Guardar"
+        },
+        "motion": {
+            "title": "Animación",
+            "play": "Reproducir",
+            "stop": "Detener",
+            "close": "Cerrar panel",
+            "transition": "Transición",
+            "speed": "Ritmo",
+            "applyToAll": "Aplicar a todas",
+            "animations": "Animaciones",
+            "add": "Añadir",
+            "chooseFirst": "Elige antes algo de la diapositiva",
+            "emptyChoose": "Elige algo de la diapositiva y añádele una animación.",
+            "emptyAdd": "Añade una animación a lo elegido.",
+            "group": "Grupo de {count}",
+            "step": "Clic {number}",
+            "earlier": "Antes",
+            "later": "Después",
+            "remove": "Quitar animación",
+            "effect": "Efecto",
+            "trigger": "Empieza",
+            "duration": "Duración (s)",
+            "delay": "Retraso (s)",
+            "secondsRange": "Escribe segundos de {min} a {max}.",
+            "transitions": {
+                "none": "Ninguna",
+                "fade": "Fundido",
+                "push": "Empujar",
+                "wipe": "Barrido",
+                "split": "Dividir",
+                "cover": "Cubrir",
+                "pull": "Descubrir",
+                "circle": "Círculo",
+                "zoom": "Zoom",
+                "random": "Aleatoria"
+            },
+            "speeds": {
+                "fast": "Rápida",
+                "med": "Media",
+                "slow": "Lenta"
+            },
+            "triggers": {
+                "onClick": "Con un clic",
+                "withPrev": "Con la anterior",
+                "afterPrev": "Tras la anterior"
+            },
+            "classes": {
+                "entrance": "Entrada",
+                "emphasis": "Énfasis",
+                "exit": "Salida"
+            },
+            "effects": {
+                "appear": "Aparecer",
+                "fade": "Fundido",
+                "flyIn": "Entrar desde abajo",
+                "wipe": "Barrido desde abajo",
+                "wipeDown": "Barrido de arriba",
+                "splitIn": "Dividir",
+                "bounce": "Rebotar",
+                "flipIn": "Voltear",
+                "zoom": "Acercar",
+                "pulse": "Pulso",
+                "spin": "Girar",
+                "grow": "Crecer",
+                "teeter": "Balancear",
+                "disappear": "Desaparecer",
+                "fadeOut": "Desvanecer",
+                "flyOut": "Salir hacia abajo",
+                "wipeOut": "Barrer",
+                "shrink": "Encoger y girar",
+                "zoomOut": "Alejar"
+            }
+        }
     },
     "positioning": {
         "twoThingsToMeasure": "Dos cosas que medir",
@@ -281,7 +553,7 @@
             "failed": "No se pudo vincular Google Drive. Reintenta."
         },
         "errors": {
-            "no-client": "Google aún no está conectado a este Polaris. Un admin puede añadirlo en Integraciones.",
+            "no-client": "Google Drive aún no está listo aquí. Pídeselo a un admin.",
             "no-account": "Esa cuenta de Google ya no está vinculada. Vincúlala otra vez.",
             "relink": "Google pide que vuelvas a vincular la cuenta para compartir archivos de Drive.",
             "not-supported": "Aquí solo se abren y guardan Docs y Sheets de Google.",
@@ -289,8 +561,101 @@
             "not-found": "Ese archivo ya no está, o esta cuenta no puede verlo.",
             "denied": "Google lo rechazó. Revisa que el archivo esté compartido con esta cuenta.",
             "failed": "Google no respondió. Reintenta en un momento.",
-            "api-off": "La API de Google Drive está apagada en el proyecto de Google de Polaris. Un admin puede activarla en Integraciones.",
+            "api-off": "Google Drive no está disponible aquí ahora. Ya se ha avisado a un admin.",
             "busy": "Google está ocupado ahora. Reintenta en un minuto."
+        }
+    },
+    "sheetMenu": {
+        "items": {
+            "copy": "Copiar",
+            "cut": "Cortar",
+            "paste": "Pegar",
+            "copySpecial": "Copia especial",
+            "pasteSpecial": "Pegado especial",
+            "pasteValue": "Solo valores",
+            "pasteFormat": "Solo formato",
+            "pasteColWidth": "Solo anchos de columna",
+            "pasteBesidesBorder": "Todo menos bordes",
+            "copyFormula": "Solo fórmulas",
+            "pasteFormula": "Solo fórmulas",
+            "clear": "Borrar",
+            "clearContent": "Borrar contenido",
+            "clearFormat": "Borrar formato",
+            "clearAll": "Borrar todo",
+            "textToNumber": "Convertir a número",
+            "insert": "Insertar",
+            "delete": "Eliminar",
+            "shiftLeft": "Celdas a la izquierda",
+            "shiftUp": "Celdas hacia arriba",
+            "shiftRight": "Celdas a la derecha",
+            "shiftDown": "Celdas hacia abajo",
+            "deleteRows": "Eliminar filas",
+            "deleteColumns": "Eliminar columnas",
+            "hideRows": "Ocultar filas",
+            "hideColumns": "Ocultar columnas",
+            "showRows": "Ver filas ocultas",
+            "showColumns": "Ver columnas ocultas",
+            "fitContent": "Ajustar al texto",
+            "freeze": "Fijar",
+            "freezeFirstRow": "Fijar primera fila",
+            "freezeFirstColumn": "Fijar primera columna",
+            "unfreeze": "Quitar fijación",
+            "protectRange": "Proteger rango",
+            "addProtection": "Añadir protección",
+            "editProtection": "Editar protección",
+            "removeProtection": "Quitar protección",
+            "protectedRanges": "Rangos protegidos",
+            "deleteSheet": "Eliminar",
+            "duplicateSheet": "Duplicar",
+            "renameSheet": "Renombrar",
+            "tabColor": "Cambiar color",
+            "hideSheet": "Ocultar",
+            "unhideSheet": "Mostrar",
+            "protectSheet": "Proteger hoja",
+            "unprotectSheet": "Desproteger hoja",
+            "sheetPermissions": "Permisos de hoja"
+        },
+        "count": {
+            "rowsAbove": {
+                "before": "Insertar",
+                "after": "filas arriba"
+            },
+            "rowsBelow": {
+                "before": "Insertar",
+                "after": "filas abajo"
+            },
+            "columnsLeft": {
+                "before": "Insertar",
+                "after": "columnas a la izquierda"
+            },
+            "columnsRight": {
+                "before": "Insertar",
+                "after": "columnas a la derecha"
+            },
+            "columnWidth": {
+                "before": "Ancho de columna",
+                "after": "px"
+            },
+            "rowHeight": {
+                "before": "Alto de fila",
+                "after": "px"
+            }
+        },
+        "freezeToRow": "Fijar hasta la fila {row}",
+        "freezeToColumn": "Fijar hasta la columna {column}",
+        "freezeToCell": "Fijar hasta {cell}",
+        "noColor": "Sin color",
+        "colors": {
+            "blue": "Azul",
+            "teal": "Cian",
+            "green": "Verde",
+            "yellow": "Amarillo",
+            "orange": "Naranja",
+            "red": "Rojo",
+            "pink": "Rosa",
+            "violet": "Violeta",
+            "slate": "Pizarra",
+            "black": "Negro"
         }
     }
 }

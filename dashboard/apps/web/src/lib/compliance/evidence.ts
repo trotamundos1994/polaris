@@ -62,6 +62,7 @@ export const EVIDENCE_CHANGE_ACTIONS: Readonly<Record<EvidenceArea, readonly str
     // The mail channel decides whether an accepted email code can be armed at all.
     authentication: [
         "instance.security.updated",
+        "instance.security.profile",
         "auth-mail.channel.set",
         "auth-mail.channel.cleared"
     ],
@@ -104,7 +105,10 @@ export const EVIDENCE_CHANGE_ACTIONS: Readonly<Record<EvidenceArea, readonly str
         "deploy.tcp_proxy.add",
         "deploy.tcp_proxy.remove",
         "deploy.domain.cert.set",
-        "deploy.domain.cert.clear"
+        "deploy.domain.cert.clear",
+        "deploy.domain.cutover.switch",
+        "deploy.domain.cutover.rollback",
+        "deploy.domain.cutover.finish"
     ],
     firewall: [
         "deploy.waf.set",

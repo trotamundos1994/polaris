@@ -13,6 +13,7 @@
 import * as ui from "@polaris/ui";
 import * as actions from "./events-actions";
 import { EventEditor } from "./event-editor";
+import { type ForceChoice, ForceJoinDialog } from "./force-join-dialog";
 import type { GameKey } from "../../../messages";
 import { hostUi } from "@polaris/app-host/client";
 import { CATCH_LABELS } from "./event-options-rare-catch";
@@ -40,10 +41,12 @@ import {
     Plus,
     RotateCcw,
     Square,
-    Trash2
+    Trash2,
+    UserPlus
 } from "lucide-react";
 
 const { useConfirm } = hostUi.confirmDialog;
+const { CopyButton } = hostUi.copyButton;
 const { useDisplayFormat } = hostUi.displayFormat;
 const { writeSnapshot } = hostUi.snapshotCache;
 const { useKeptSnapshot } = hostUi.liveRead;
@@ -84,7 +87,7 @@ const HELD: Readonly<
  *  options as they start. */
 const KINDS_BY_PLACE = catalog.HELD_WHERE.map((where) => ({
     where,
-    kinds: catalog.EVENT_KINDS.filter(
+    kinds: catalog.OFFERED_KINDS.filter(
         (kind) => catalog.heldWhere(catalog.newPreset(kind, "kind")) === where
     )
 }));
@@ -197,6 +200,7 @@ function scoreFigure(kind: catalog.EventKind, score: number, locale: string): st
     // first): shown as the time it took, never as that number.
     const took = catalog.finishedIn(kind, score);
     if (took !== null) return formatDuration(took * 1000, language);
+    if (kind === "acid-rain") return formatCount(catalog.acidParts(score).place, language);
     return catalog.KIND_INFO[kind].unit === "seconds"
         ? formatDuration(score * 1000, language)
         : formatCount(score, language);
@@ -214,7 +218,9 @@ function scoreText(
         catalog.KIND_INFO[kind].unit === "seconds" || catalog.finishedIn(kind, score) !== null
             ? ""
             : kindUnit(t, kind);
-    return unit ? `${figure} ${unit}` : figure;
+    const text = unit ? `${figure} ${unit}` : figure;
+    const dry = kind === "acid-rain" ? catalog.acidParts(score).dry : 0;
+    return dry > 0 ? `${text}, ${t("events.acidDry", { dry })}` : text;
 }
 
 /** m:ss, or h:mm:ss past an hour. */
@@ -406,6 +412,17 @@ function stageFacts(t: GameText<"minecraft">, preset: catalog.EventPreset): stri
             const options = preset.options as catalog.EventOptions<"boat-race">;
             return [t("events.facts.boatRace", { laps: options.laps, height: options.height })];
         }
+        case "downhill-race": {
+            const options = preset.options as catalog.EventOptions<"downhill-race">;
+            return [
+                t("events.facts.downhillRace", {
+                    steepness: t(
+                        `events.downhillSteepness.${options.steepness}` as GameKey<"minecraft">
+                    ),
+                    height: options.height
+                })
+            ];
+        }
         case "dropper": {
             const options = preset.options as catalog.EventOptions<"dropper">;
             return [
@@ -414,6 +431,38 @@ function stageFacts(t: GameText<"minecraft">, preset: catalog.EventPreset): stri
                     difficulty: t(
                         `events.difficulties.${options.difficulty}` as GameKey<"minecraft">
                     )
+                })
+            ];
+        }
+        case "nether-maze": {
+            const options = preset.options as catalog.EventOptions<"nether-maze">;
+            return [
+                t("events.facts.netherMaze", {
+                    size: t(`events.mazeSizes.${options.size}` as GameKey<"minecraft">),
+                    hazards: t(`events.mazeHazards.${options.hazards}` as GameKey<"minecraft">),
+                    height: options.height
+                })
+            ];
+        }
+        case "elytra-race": {
+            const options = preset.options as catalog.EventOptions<"elytra-race">;
+            return [
+                t("events.facts.elytraRace", {
+                    laps: options.laps,
+                    obstacles: t(
+                        `events.elytraObstacles.${options.obstacles}` as GameKey<"minecraft">
+                    ),
+                    height: options.height
+                })
+            ];
+        }
+        case "acid-rain": {
+            const options = preset.options as catalog.EventOptions<"acid-rain">;
+            return [
+                t("events.facts.acidRain", {
+                    size: t(`events.acidSizes.${options.size}` as GameKey<"minecraft">),
+                    acidity: t(`events.acidities.${options.acidity}` as GameKey<"minecraft">),
+                    height: options.height
                 })
             ];
         }
@@ -447,6 +496,14 @@ function stageItemsFact(t: GameText<"minecraft">, preset: catalog.EventPreset): 
             return t("events.facts.dropperSafe");
         case "boat-race":
             return t("events.facts.boatRaceBoats");
+        case "downhill-race":
+            return t("events.facts.downhillRaceBoats");
+        case "nether-maze":
+            return t("events.facts.netherMazeSafe");
+        case "acid-rain":
+            return t("events.facts.acidRainSafe");
+        case "elytra-race":
+            return t("events.facts.elytraRaceSafe");
         default:
             return t("events.facts.parkourItems");
     }
@@ -550,6 +607,7 @@ function EventExplained({
                 )
             }),
             t("events.facts.meteorsLand"),
+            ...(options.infection ? [t("events.facts.meteorInfection")] : []),
             t("events.facts.pickaxes")
         );
     }
@@ -566,8 +624,7 @@ function EventExplained({
         facts.push(
             t("events.facts.duelJoin"),
             t("events.facts.duelKit", {
-                kit: t(`events.kits.${options.kit}` as GameKey<"minecraft">),
-                hearts: options.downHearts
+                kit: t(`events.kits.${options.kit}` as GameKey<"minecraft">)
             }),
             t("events.facts.duelKeepInventory"),
             t("events.facts.duelNeeds")
@@ -692,6 +749,9 @@ export function MinecraftEvents({
     );
     const [pending, startTransition] = useTransition();
     const [confirm, confirmElement] = useConfirm();
+    /** The "Bring players in" dialog: open, and what the server refused it with. */
+    const [forcing, setForcing] = useState(false);
+    const [forceError, setForceError] = useState<string | null>(null);
     const [now, setNow] = useState(() => Date.now());
 
     const accept = useCallback(
@@ -703,8 +763,7 @@ export function MinecraftEvents({
         [installedAppId]
     );
 
-    const dirty =
-        view !== null && draft !== null && JSON.stringify(draft) !== JSON.stringify(view.config);
+    const dirty = view !== null && draft !== null && ui.isDirty(view.config, draft);
 
     // Read on open and again on a beat: quickly while something is on, so the
     // clock and the standings move; slowly otherwise, so an event that starts
@@ -853,6 +912,31 @@ export function MinecraftEvents({
         });
     }
 
+    function bringIn(choice: ForceChoice): void {
+        setForceError(null);
+        setNote(null);
+        startTransition(async () => {
+            const answer = await actions.forceJoinAction({ installedAppId, ...choice });
+            if (!answer.view) {
+                setForceError(answer.error ?? t("events.errors.forceJoin"));
+                return;
+            }
+            accept(answer.view, false);
+            setForcing(false);
+            const offline = answer.offline ?? [];
+            setNote(
+                [
+                    t("events.broughtIn", { count: answer.brought ?? 0 }),
+                    offline.length > 0
+                        ? t("events.broughtSkipped", { names: offline.join(", ") })
+                        : null
+                ]
+                    .filter(Boolean)
+                    .join(" ")
+            );
+        });
+    }
+
     function startNow(): void {
         startTransition(async () => {
             const answer = await actions.startNowAction(installedAppId);
@@ -923,6 +1007,35 @@ export function MinecraftEvents({
             const answer = await actions.dismissStashAction({ installedAppId, id });
             if (answer.view) accept(answer.view, false);
             else setError(answer.error ?? t("events.errors.stashDismiss"));
+        });
+    }
+
+    function retryArena(id: string): void {
+        startTransition(async () => {
+            const answer = await actions.retryArenaAction({ installedAppId, id });
+            if (!answer.view) {
+                setError(answer.error ?? t("events.errors.arenaRetry"));
+                return;
+            }
+            accept(answer.view, false);
+            if (answer.outcome === "cleared") setNote(t("events.arenaCleared"));
+            else if (answer.outcome === "offline") setError(t("events.errors.notRunning"));
+            else if (answer.outcome === "later") setNote(t("events.arenaRetrying"));
+            else setError(t("events.arenaStillThere"));
+        });
+    }
+
+    async function dismissArena(id: string): Promise<void> {
+        const sure = await confirm({
+            title: t("events.dismissArenaTitle"),
+            description: t("events.dismissArenaHint"),
+            confirmLabel: t("events.dismissIt")
+        });
+        if (!sure) return;
+        startTransition(async () => {
+            const answer = await actions.dismissArenaAction({ installedAppId, id });
+            if (answer.view) accept(answer.view, false);
+            else setError(answer.error ?? t("events.errors.arenaDismiss"));
         });
     }
 
@@ -1003,6 +1116,21 @@ export function MinecraftEvents({
                                         {t("events.startNow")}
                                     </ui.Button>
                                 )}
+                                {/* A snapshot kept from before these fields were sent has none. */}
+                                {view.run.takesForced === true && (
+                                    <ui.Button
+                                        variant="secondary"
+                                        size="sm"
+                                        disabled={pending}
+                                        onClick={() => {
+                                            setForceError(null);
+                                            setForcing(true);
+                                        }}
+                                    >
+                                        <UserPlus className="size-4" />
+                                        {t("events.bringIn")}
+                                    </ui.Button>
+                                )}
                                 <ui.Button
                                     variant="secondary"
                                     size="sm"
@@ -1023,7 +1151,7 @@ export function MinecraftEvents({
                                     className="flex items-center justify-between gap-3 rounded-md bg-muted/40 px-3 py-1.5"
                                 >
                                     <span className="min-w-0 truncate">
-                                        <span className="mr-2 tabular-nums text-muted-foreground">
+                                        <span className="me-2 tabular-nums text-muted-foreground">
                                             {index + 1}
                                         </span>
                                         {one.name}
@@ -1034,6 +1162,32 @@ export function MinecraftEvents({
                                 </li>
                             ))}
                         </ol>
+                    )}
+                    {view?.run && (view.run.forced?.length ?? 0) > 0 && (
+                        <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                            <p className="font-medium text-foreground">{t("events.broughtList")}</p>
+                            <ul className="flex flex-wrap gap-x-3 gap-y-0.5">
+                                {view.run.forced.map((one) => (
+                                    <li
+                                        key={`${one.name}-${one.at}`}
+                                        className="min-w-0 max-w-full truncate"
+                                        title={display.dateTime(one.at)}
+                                    >
+                                        {t("events.broughtBy", { name: one.name, by: one.byName })}
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
+                    {forcing && view?.run && (
+                        <ForceJoinDialog
+                            online={view.run.online ?? []}
+                            inEvent={view.run.inEvent ?? []}
+                            pending={pending}
+                            error={forceError}
+                            onClose={() => setForcing(false)}
+                            onConfirm={bringIn}
+                        />
                     )}
                     {view && settings?.random.enabled && (
                         <DrawStatus
@@ -1388,7 +1542,7 @@ export function MinecraftEvents({
                         <ui.Skeleton className="h-28 w-full" />
                     ) : (
                         <>
-                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                                 <label className="flex flex-col gap-1 text-sm">
                                     <span className="font-medium">
                                         {t("events.playersPlayingAtLeast")}
@@ -1522,15 +1676,15 @@ export function MinecraftEvents({
                                             />
                                             {t("events.anyTimeOfDay")}
                                         </label>
-                                        <div className="grid gap-3 sm:grid-cols-4">
+                                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                                             {settings.random.from !== settings.random.to && (
                                                 <>
                                                     <label className="flex flex-col gap-1 text-sm">
                                                         <span className="font-medium">
                                                             {t("events.from")}
                                                         </span>
-                                                        <ui.Input
-                                                            type="time"
+                                                        <ui.DateInput
+                                                            mode="time"
                                                             value={settings.random.from}
                                                             disabled={locked}
                                                             onChange={(event) =>
@@ -1544,8 +1698,8 @@ export function MinecraftEvents({
                                                         <span className="font-medium">
                                                             {t("events.until")}
                                                         </span>
-                                                        <ui.Input
-                                                            type="time"
+                                                        <ui.DateInput
+                                                            mode="time"
                                                             value={settings.random.to}
                                                             disabled={locked}
                                                             onChange={(event) =>
@@ -1817,9 +1971,9 @@ export function MinecraftEvents({
                                                         days={entry.days}
                                                         onChange={(days) => update({ days })}
                                                     />
-                                                    <ui.Input
+                                                    <ui.DateInput
                                                         className="w-28"
-                                                        type="time"
+                                                        mode="time"
                                                         aria-label={t("events.at")}
                                                         disabled={locked}
                                                         value={entry.at}
@@ -1836,7 +1990,7 @@ export function MinecraftEvents({
                                                     <ui.Button
                                                         variant="ghost"
                                                         size="icon-sm"
-                                                        className="ml-auto"
+                                                        className="ms-auto"
                                                         aria-label={t("events.removeThisTime")}
                                                         title={t("events.removeThisTime")}
                                                         disabled={locked}
@@ -1865,18 +2019,18 @@ export function MinecraftEvents({
 
             {/* Saving what was changed above. */}
             {(dirty || error || note) && (
-                <div className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-elevated px-4 py-3 shadow-modal">
-                    <span
-                        className={ui.cn(
-                            "text-sm",
-                            error || problem ? "text-danger" : "text-muted-foreground"
-                        )}
-                        role={error ? "alert" : undefined}
-                    >
-                        {error ?? (dirty ? (problem ?? t("events.unsavedChanges")) : note)}
-                    </span>
+                <ui.FloatingSaveBar
+                    status={
+                        <span
+                            className={error || problem ? "text-danger" : undefined}
+                            role={error ? "alert" : undefined}
+                        >
+                            {error ?? (dirty ? (problem ?? t("events.unsavedChanges")) : note)}
+                        </span>
+                    }
+                >
                     {dirty && (
-                        <div className="flex items-center gap-2">
+                        <>
                             <ui.Button
                                 variant="ghost"
                                 disabled={pending}
@@ -1891,9 +2045,9 @@ export function MinecraftEvents({
                                 {pending && <Loader2 className="size-4 animate-spin" />}
                                 {t("events.save")}
                             </ui.Button>
-                        </div>
+                        </>
                     )}
-                </div>
+                </ui.FloatingSaveBar>
             )}
 
             {/* Prizes still owed. */}
@@ -2003,6 +2157,77 @@ export function MinecraftEvents({
                                             title={t("events.dismissStash", { name: one.player })}
                                             disabled={!canManage || pending}
                                             onClick={() => void dismissStash(one.id, one.player)}
+                                        >
+                                            <Trash2 className="size-4" />
+                                        </ui.Button>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    </ui.CardBody>
+                </ui.Card>
+            )}
+
+            {/* Arenas whose box still held blocks after a few goes at taking them down. */}
+            {view && (view.arenaRemains ?? []).length > 0 && (
+                <ui.Card>
+                    <ui.CardBody className="flex flex-col gap-2">
+                        <div>
+                            <p className="text-sm font-medium">{t("events.arenaRemains")}</p>
+                            <p className="text-xs text-muted-foreground">
+                                {t("events.arenaRemainsHint")}
+                            </p>
+                        </div>
+                        <ul className="flex flex-col divide-y divide-border rounded-md border border-border">
+                            {(view.arenaRemains ?? []).map((one) => {
+                                const where = t("events.arenaBox", {
+                                    x1: one.box.x1,
+                                    y1: one.box.y1,
+                                    z1: one.box.z1,
+                                    x2: one.box.x2,
+                                    y2: one.box.y2,
+                                    z2: one.box.z2
+                                });
+                                const count = one.retrying
+                                    ? t("events.arenaBeingCleared")
+                                    : one.count === null
+                                      ? t("events.arenaUncounted")
+                                      : t("events.arenaBlocksLeft", { count: one.count });
+                                const corners = `${one.box.x1} ${one.box.y1} ${one.box.z1} ${one.box.x2} ${one.box.y2} ${one.box.z2}`;
+                                return (
+                                    <li
+                                        key={one.id}
+                                        className="flex items-center gap-3 px-3 py-2 text-sm"
+                                    >
+                                        <div className="flex min-w-0 flex-1 flex-col">
+                                            <span className="font-medium">
+                                                {kindLabel(t, one.kind)}
+                                            </span>
+                                            <span className="break-words text-muted-foreground">
+                                                {where} - {count}
+                                            </span>
+                                        </div>
+                                        <CopyButton
+                                            value={corners}
+                                            label={t("events.copyArenaBox")}
+                                        />
+                                        <ui.Button
+                                            variant="ghost"
+                                            size="icon-sm"
+                                            aria-label={t("events.clearArenaNow")}
+                                            title={t("events.clearArenaNow")}
+                                            disabled={!canManage || pending || one.retrying}
+                                            onClick={() => retryArena(one.id)}
+                                        >
+                                            <RotateCcw className="size-4" />
+                                        </ui.Button>
+                                        <ui.Button
+                                            variant="ghost"
+                                            size="icon-sm"
+                                            aria-label={t("events.dismissArena")}
+                                            title={t("events.dismissArena")}
+                                            disabled={!canManage || pending}
+                                            onClick={() => void dismissArena(one.id)}
                                         >
                                             <Trash2 className="size-4" />
                                         </ui.Button>

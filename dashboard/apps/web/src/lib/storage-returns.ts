@@ -41,11 +41,13 @@ type Db = Pick<
     | "organizationBanner"
     | "chatSpaceAvatar"
     | "chatChannelAvatar"
+    | "chatWebhookAvatar"
     | "chatAttachment"
     | "chatUpload"
     | "chatScheduledFile"
     | "meetingAttachment"
     | "chatReportFile"
+    | "chatSpaceEmoji"
     | "taskAttachment"
     | "mailUpload"
     | "mailAttachment"
@@ -70,7 +72,8 @@ const REPOINT: Record<string, (db: Db, path: string, to: string) => Promise<numb
             db.organizationAvatar.updateMany({ where, data }),
             db.organizationBanner.updateMany({ where, data }),
             db.chatSpaceAvatar.updateMany({ where, data }),
-            db.chatChannelAvatar.updateMany({ where, data })
+            db.chatChannelAvatar.updateMany({ where, data }),
+            db.chatWebhookAvatar.updateMany({ where, data })
         ]);
         return total(counts);
     },
@@ -88,7 +91,8 @@ const REPOINT: Record<string, (db: Db, path: string, to: string) => Promise<numb
             db.chatScheduledFile.updateMany({ where, data }),
             db.chatScheduledFile.updateMany(poster),
             db.meetingAttachment.updateMany({ where, data }),
-            db.chatReportFile.updateMany({ where, data })
+            db.chatReportFile.updateMany({ where, data }),
+            db.chatSpaceEmoji.updateMany({ where, data })
         ]);
         return total(counts);
     },

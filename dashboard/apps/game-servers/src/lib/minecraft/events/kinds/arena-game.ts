@@ -5,7 +5,7 @@
  * written once (`arena-service.ts`) and every kind only fills in its own part.
  *
  * A kind lives in two files: `<kind>.ts`, pure, with its map, its commands and
- * its maths, and `<kind>-service.ts`, which runs a tick of it against the
+ * its math, and `<kind>-service.ts`, which runs a tick of it against the
  * server and hands the arena an `ArenaGame`. The registry is `arena-games.ts`.
  *
  * The team duel, the build battle and the king of the ring were written before
@@ -13,6 +13,7 @@
  */
 
 import type { Spot } from "./arena";
+import type * as decor from "./arena-decor";
 import type * as stored from "../state";
 import type * as catalog from "../catalog";
 import type * as speech from "../../speech";
@@ -48,13 +49,6 @@ export interface KindContext {
         /** For `air`: how far over the highest thing in its footprint. */
         lift?: number
     ): Promise<stored.Point | "failed" | null>;
-    /**
-     * Where the beam up to something in the sky stands (`beam-entry.ts`): open,
-     * flat ground nearest the players - or, with nobody in the Overworld,
-     * nearest `near`. `none` when there is nowhere like that, `unknown` when
-     * the ground could not be read at all.
-     */
-    findEntry(near: { x: number; z: number }): Promise<stored.Point | "none" | "unknown">;
     /** The place given up, for the reason given, and another looked for; throws
      *  once the tries run out. */
     giveUpPlace(point: stored.Point, why?: PlaceRefusal): Promise<void>;
@@ -67,6 +61,9 @@ export interface KindContext {
     readonly stashOwner: stashService.StashOwner;
     /** How long one tick is, in seconds: what a second in the circle is counted by. */
     readonly tickSeconds: number;
+    /** The season what it builds now is dressed for (`arena-decor`), with what
+     *  the server can show of it; null out of season, or with it switched off. */
+    dressing(): Promise<decor.Dressing | null>;
 }
 
 /** The event cannot go on, for the reason given. */
@@ -106,6 +103,18 @@ export interface ArenaGame {
     /** The kind's own state as it is built, written with the arena: the
      *  version of its layout, so a run built before an update keeps it. */
     built?(run: stored.EventRun): Record<string, unknown>;
+    /** What the kind asks the server before it builds - what its version can
+     *  show - kept in the run's game state for `fills` and `built` to read. */
+    prepare?(ctx: KindContext): Promise<Record<string, unknown>>;
+    /** Where the season's pieces may go (`arena-decor`), off everything played
+     *  on; none when absent. */
+    decorSpots?(run: stored.EventRun, box: stored.Box): decor.Spot[];
+    /** What those pieces must not be (`arena-decor.Rules`). */
+    readonly decorRules?: decor.Rules;
+    /** Which of its own blocks only frame the game - walls, rims, posts,
+     *  lights - and so wear the season's (`arena-decor.SEASON_TRIM`); nothing
+     *  played on. None recolored when absent. */
+    readonly trim?: decor.Trim;
     /** Lines run once the fills are in: what a chest holds, say. */
     decorate?(run: stored.EventRun, box: stored.Box, syntax: ItemSyntax): string[];
     /** Every item it hands out, marked, for taking back. */
@@ -119,6 +128,10 @@ export interface ArenaGame {
     side(run: stored.EventRun, index: number): number;
     /** Where an entrant stands at "Go!" and is put back to while waiting. */
     spot(run: stored.EventRun, entrant: stored.Entrant): Spot;
+    /** Where an entrant who dies comes back, for a kind played on past a
+     *  death: chosen as they respawn where the server has the Polaris plugin
+     *  or mod (`in-server.respawnSet`), never by moving their spawn point. */
+    respawn?(run: stored.EventRun, entrant: stored.Entrant): Spot;
     /** Said once as the event begins, before anybody is brought in (teams,
      *  counts), in the server's own language. */
     beginLines?(preset: catalog.EventPreset, language: catalog.Language): string[];
@@ -130,14 +143,22 @@ export interface ArenaGame {
     goLines(ctx: KindContext, syntax: ItemSyntax): Promise<string[]>;
     /** One tick of play; a sentence when it is decided before its time is up. */
     tick(ctx: KindContext, lines: string[]): Promise<string | null>;
+    /** The boss bar's name while it plays, in place of the event's name and
+     *  clock (`events-service` showClock), redrawn every second. */
+    barName?(run: stored.EventRun, now: number, language: speech.Speech): string;
     /** Sent far oftener than the tick (`events-service` quick look), nothing read. */
     quickLines?(run: stored.EventRun): string[];
     /** The final scores, by name. */
     results(run: stored.EventRun): Map<string, number>;
     /** What breaks a tie on score, the lower the better (`plan.podium`). */
     tiebreak?(run: stored.EventRun): Record<string, number>;
-    /** Said with the results. */
-    resultLines(run: stored.EventRun, language: speech.Speech): string[];
+    /** Said with the results. Never names as winner anybody in `disqualified`
+     *  (lowercased): the podium below it leaves them off. */
+    resultLines(
+        run: stored.EventRun,
+        language: speech.Speech,
+        disqualified: ReadonlySet<string>
+    ): string[];
     /** Its teams and counts removed, with the rest of the event's own. */
     endLines?(run: stored.EventRun): string[];
     /**

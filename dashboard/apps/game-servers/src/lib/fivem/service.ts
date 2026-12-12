@@ -781,7 +781,7 @@ export async function applyFivemFirewallBans(
 
 /** What a server was created with, waiting for there to be a server. */
 export interface PendingSetup {
-    /** Config values to write, as `key` -> value, resolved against the catalogue. */
+    /** Config values to write, as `key` -> value, resolved against the catalog. */
     readonly settings: Readonly<Record<string, string>>;
 }
 
@@ -886,7 +886,7 @@ export interface FivemRule {
     /**
      * What the config holds, or null when it does not set it.
      *
-     * Always null for a setting the catalogue marks secret, whatever the file
+     * Always null for a setting the catalog marks secret, whatever the file
      * says: one of these is a Steam API key, and a screen that has no need to
      * print a credential back must not be sent one to print.
      */
@@ -1140,6 +1140,38 @@ export async function setConsolePassword(
             writeSetting(cfg, RCON_PASSWORD_KEY, password)
         );
     });
+}
+
+/**
+ * Write the console password the deploy already holds into the server's config,
+ * and restart it so the server takes it.
+ *
+ * For a server whose files were copied from another: the copy's config still
+ * names the source's password, while its deploy was given one of its own, so
+ * Polaris would speak a password the copy has never heard. The running server is
+ * not asked first, as `setConsolePassword` does - it is the one thing that does
+ * not know the new password - so the file is written and the server restarted.
+ * False when there is no config to write yet; the image writes one from the
+ * environment on its first start, which already carries the right password.
+ */
+export async function adoptConsolePassword(
+    ownerId: string,
+    installedAppId: string,
+    password: string
+): Promise<boolean> {
+    if (!access.isConsolePassword(password)) throw new Error(access.CONSOLE_PASSWORD_HINT);
+    const written = await withFivemServer(ownerId, installedAppId, async (server) => {
+        const cfg = await readContainerFile(server.container, SERVER_CFG);
+        if (cfg === null) return false;
+        await writeContainerFile(
+            server.container,
+            SERVER_CFG,
+            writeSetting(cfg, RCON_PASSWORD_KEY, password)
+        );
+        return true;
+    });
+    if (written) await restartServer(ownerId, installedAppId);
+    return written;
 }
 
 /**

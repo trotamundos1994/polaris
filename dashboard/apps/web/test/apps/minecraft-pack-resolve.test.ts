@@ -67,6 +67,13 @@ vi.mock("@polaris-app/game-servers/src/lib/minecraft/modrinth", async (importOri
     };
 });
 
+/** What the image carries, by file, as its checksum. */
+const carried = new Map<string, string>();
+
+vi.mock("@polaris-app/game-servers/src/lib/minecraft/polaris-mod-files", () => ({
+    bundledSha1: vi.fn(async (file: string) => carried.get(file) ?? null)
+}));
+
 const {
     clientMods,
     isJarName,
@@ -99,6 +106,46 @@ beforeEach(() => {
 });
 
 describe("the pack a player installs", () => {
+    const SYMBIOTE = "symbiote-neoforge-1.21.4.jar";
+    const symbioteOn = {
+        name: "ExampleSMP",
+        software: "NEOFORGE",
+        version: "1.21.4",
+        projects: "securitycraft?",
+        config: {},
+        mods: `https://polaris.example/api/minecraft/mod/${SYMBIOTE}`,
+        base: "http://192.168.1.20:3000/",
+        installedAppId: "01a0a00b-35c5-7932-861e-1b2161a9b298"
+    };
+
+    it("carries Symbiote when the server does, from the server's pack link at the address the player reached", async () => {
+        carried.set(SYMBIOTE, "a".repeat(40));
+        const pack = await resolvePack(symbioteOn);
+        expect(pack.mods.map((mod) => [mod.filename, mod.where, mod.url, mod.sha1])).toEqual([
+            ["securitycraft-1.0.0.jar", "server", "https://cdn.modrinth.com/securitycraft.jar", ""],
+            [
+                SYMBIOTE,
+                "server",
+                packUrl("http://192.168.1.20:3000/", symbioteOn.installedAppId, SYMBIOTE),
+                "a".repeat(40)
+            ]
+        ]);
+        expect(pack.missing).toEqual([]);
+    });
+
+    it("leaves Symbiote out when the server does not carry it", async () => {
+        carried.set(SYMBIOTE, "a".repeat(40));
+        const pack = await resolvePack({ ...symbioteOn, mods: "" });
+        expect(pack.mods.map((mod) => mod.filename)).toEqual(["securitycraft-1.0.0.jar"]);
+    });
+
+    it("says Symbiote is missing when this Polaris was built without it", async () => {
+        carried.clear();
+        const pack = await resolvePack(symbioteOn);
+        expect(pack.mods.map((mod) => mod.filename)).toEqual(["securitycraft-1.0.0.jar"]);
+        expect(pack.missing).toEqual(["symbiote"]);
+    });
+
     it("carries the server's mods and the players' own, each marked with where it runs", async () => {
         const pack = await resolvePack({
             name: "ExampleSMP",
@@ -292,7 +339,7 @@ describe("the pack a player installs", () => {
 });
 
 describe("the server's mods a player is shown", () => {
-    it("is what the install hands out, with the libraries labelled by what needs them", async () => {
+    it("is what the install hands out, with the libraries labeled by what needs them", async () => {
         needs.set("trashslot", ["balm"]);
         needs.set("comforts", ["balm"]);
         needs.set("balm", ["balm-core"]);
@@ -353,7 +400,9 @@ describe("the link the players are given", () => {
         const token = packToken("server-1");
         expect(packTokenMatches("server-1", token)).toBe(true);
         expect(packTokenMatches("server-2", token)).toBe(false);
-        expect(packTokenMatches("server-1", `${token.slice(0, -1)}x`)).toBe(false);
+        // One character off - never the one it already ends in.
+        const last = token.at(-1) === "x" ? "y" : "x";
+        expect(packTokenMatches("server-1", `${token.slice(0, -1)}${last}`)).toBe(false);
         expect(packTokenMatches("server-1", "")).toBe(false);
     });
 

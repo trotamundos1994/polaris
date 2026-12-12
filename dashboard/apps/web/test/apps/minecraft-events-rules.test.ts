@@ -41,7 +41,6 @@ describe("a kind added in an update", () => {
         const added = read.presets.filter((one) => one.id.startsWith("default-"));
         expect(added.map((one) => one.kind)).toEqual([
             "tnt-run",
-            "boat-race",
             "dropper",
             "capture-the-flag",
             "hide-and-seek",
@@ -49,9 +48,28 @@ describe("a kind added in an update", () => {
             "sky-wars",
             "village-defense",
             "bingo",
-            "boss-fishing"
+            "boss-fishing",
+            "nether-maze",
+            "acid-rain",
+            "elytra-race",
+            "downhill-race",
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
         ]);
         expect(added.find((one) => one.kind === "hot-potato")?.name).toBe("Patata bomba");
+        expect(added.find((one) => one.kind === "nether-maze")?.name).toBe("Laberintos mortales");
+        expect(added.find((one) => one.kind === "acid-rain")?.name).toBe("Lluvia ácida");
+        expect(added.find((one) => one.kind === "elytra-race")?.name).toBe("Carrera aérea");
+        expect(added.find((one) => one.kind === "downhill-race")?.name).toBe("Descenso en barca");
+        expect(added.find((one) => one.kind === "impostor")?.name).toBe("Impostor");
+        expect(added.find((one) => one.kind === "impostor")?.minPlayers).toBe(4);
+        expect(added.find((one) => one.kind === "glass-bridge")?.name).toBe("Puente frágil");
+        expect(added.find((one) => one.kind === "tug-of-war")?.name).toBe("Tira y afloja");
+        expect(added.find((one) => one.kind === "pillars")?.name).toBe("Pilares");
+        expect(added.find((one) => one.kind === "knockback-brawl")?.name).toBe("Empujones");
         expect(read.settings.defaults).toBe(catalog.DEFAULTS_VERSION);
         // Saved since: one deleted after that stays deleted.
         expect(
@@ -61,6 +79,72 @@ describe("a kind added in an update", () => {
         ).toEqual(["fish", "quiz"]);
     });
 
+    it("gives a server saved at an earlier version only the kinds added since", () => {
+        const added = (version: number) =>
+            catalog
+                .readEventsConfig(saved(version, []))
+                .presets.filter((one) => one.id.startsWith("default-"))
+                .map((one) => one.kind);
+        expect(added(3)).toEqual([
+            "nether-maze",
+            "acid-rain",
+            "elytra-race",
+            "downhill-race",
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(4)).toEqual([
+            "acid-rain",
+            "elytra-race",
+            "downhill-race",
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(5)).toEqual([
+            "elytra-race",
+            "downhill-race",
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(6)).toEqual([
+            "downhill-race",
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(9)).toEqual([
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(10)).toEqual([
+            "impostor",
+            "glass-bridge",
+            "tug-of-war",
+            "pillars",
+            "knockback-brawl"
+        ]);
+        expect(added(11)).toEqual(["glass-bridge", "tug-of-war", "pillars", "knockback-brawl"]);
+        expect(added(12)).toEqual(["tug-of-war", "pillars", "knockback-brawl"]);
+        expect(added(13)).toEqual(["pillars", "knockback-brawl"]);
+        expect(added(14)).toEqual(["knockback-brawl"]);
+        expect(added(15)).toEqual(["knockback-brawl"]);
+        expect(added(16)).toEqual([]);
+    });
+
     it("joins the draw only where the draw took every event the server had", () => {
         const all = catalog.readEventsConfig(
             saved(2, [
@@ -68,7 +152,7 @@ describe("a kind added in an update", () => {
                 { presetId: "quiz", weight: 2 }
             ])
         );
-        expect(all.settings.random.pool).toHaveLength(12);
+        expect(all.settings.random.pool).toHaveLength(20);
         expect(all.settings.random.pool.every((entry) => entry.weight === 2)).toBe(true);
         const some = catalog.readEventsConfig(saved(2, [{ presetId: "fish", weight: 1 }]));
         expect(some.settings.random.pool).toEqual([{ presetId: "fish", weight: 1 }]);
@@ -93,13 +177,144 @@ describe("a kind added in an update", () => {
         expect(read.presets).toHaveLength(40);
         expect(read.presets.slice(35).map((one) => one.kind)).toEqual([
             "tnt-run",
-            "boat-race",
             "dropper",
             "capture-the-flag",
-            "hide-and-seek"
+            "hide-and-seek",
+            "hot-potato"
         ]);
         expect(read.settings.random.pool).toHaveLength(40);
         expect(catalog.eventsConfigSchema.safeParse(read).success).toBe(true);
+    });
+});
+
+describe("a meteor shower's prizes", () => {
+    const read = (defaults: number, rewards: catalog.Rewards) =>
+        catalog
+            .readEventsConfig({
+                [catalog.EVENTS_KEY]: {
+                    presets: [{ ...catalog.newPreset("meteor-shower", "meteors"), rewards }],
+                    settings: { defaults }
+                }
+            })
+            .presets.find((one) => one.id === "meteors")!.rewards;
+    const steady = catalog.DEFAULT_PRIZES["mining-rush"];
+
+    it("pays more than steady work, and brings the old prizes up once", () => {
+        const meteor = catalog.DEFAULT_PRIZES["meteor-shower"];
+        const diamonds = (rewards: catalog.Rewards) =>
+            rewards.first.items.find((item) => item.id === "minecraft:diamond")?.count ?? 0;
+        expect(diamonds(meteor)).toBeGreaterThan(diamonds(steady));
+        expect(catalog.newPreset("meteor-shower", "m").rewards).toEqual(meteor);
+        expect(read(8, steady)).toEqual(meteor);
+        // Changed by the operator, or saved since: theirs.
+        const theirs = { ...steady, everyone: catalog.NO_REWARD };
+        expect(read(8, theirs)).toEqual(theirs);
+        expect(read(catalog.DEFAULTS_VERSION, steady)).toEqual(steady);
+    });
+});
+
+describe("hide and seek's time to hide", () => {
+    const seek = (hideSeconds: number, minutes = 7) => {
+        const preset = catalog.newPreset("hide-and-seek", "seek") as catalog.EventPreset & {
+            options: catalog.EventOptions<"hide-and-seek">;
+        };
+        return { ...preset, minutes, options: { ...preset.options, hideSeconds } };
+    };
+    const read = (defaults: number, hideSeconds: number) => {
+        const preset = catalog
+            .readEventsConfig({
+                [catalog.EVENTS_KEY]: { presets: [seek(hideSeconds)], settings: { defaults } }
+            })
+            .presets.find((one) => one.id === "seek")!;
+        return (preset.options as catalog.EventOptions<"hide-and-seek">).hideSeconds;
+    };
+
+    it("brings the old default up once, and keeps one chosen since", () => {
+        expect(catalog.HIDE_SECONDS).toBe(90);
+        expect(read(7, 45)).toBe(catalog.HIDE_SECONDS);
+        expect(read(7, 60)).toBe(60);
+        expect(read(9, 75)).toBe(catalog.HIDE_SECONDS);
+        expect(read(9, 45)).toBe(45);
+        expect(read(catalog.DEFAULTS_VERSION, 45)).toBe(45);
+        expect(read(catalog.DEFAULTS_VERSION, 75)).toBe(75);
+        expect(
+            (
+                catalog.newPreset("hide-and-seek", "x")
+                    .options as catalog.EventOptions<"hide-and-seek">
+            ).hideSeconds
+        ).toBe(90);
+    });
+
+    it("brings it up in a three-minute event too, and lets it be as long as allowed", () => {
+        const preset = catalog
+            .readEventsConfig({
+                [catalog.EVENTS_KEY]: { presets: [seek(75, 3)], settings: { defaults: 9 } }
+            })
+            .presets.find((one) => one.id === "seek")!;
+        expect((preset.options as catalog.EventOptions<"hide-and-seek">).hideSeconds).toBe(90);
+        expect(catalog.presetSchema.safeParse(preset).success).toBe(true);
+        // The hiding no longer comes out of the seeking: any time to hide fits.
+        expect(catalog.presetSchema.safeParse(seek(catalog.MOST_HIDE_SECONDS, 3)).success).toBe(
+            true
+        );
+        expect(catalog.presetSchema.safeParse(seek(catalog.MOST_HIDE_SECONDS + 1)).success).toBe(
+            false
+        );
+        expect(catalog.presetSchema.safeParse(seek(14)).success).toBe(false);
+    });
+});
+
+describe("hide and seek's time to seek", () => {
+    type Seek = catalog.EventPreset & { options: catalog.EventOptions<"hide-and-seek"> };
+    const seek = (options: Partial<catalog.EventOptions<"hide-and-seek">> = {}, minutes = 7) => {
+        const preset = catalog.newPreset("hide-and-seek", "seek") as Seek;
+        return { ...preset, minutes, options: { ...preset.options, ...options } } as Seek;
+    };
+    const read = (preset: Seek, defaults: number) =>
+        catalog
+            .readEventsConfig({
+                [catalog.EVENTS_KEY]: { presets: [preset], settings: { defaults } }
+            })
+            .presets.find((one) => one.id === "seek")!
+            .options as catalog.EventOptions<"hide-and-seek">;
+
+    it("follows the arena's size by default, after the whole time to hide", () => {
+        const fresh = seek();
+        expect(fresh.options.seekMinutes).toBe("auto");
+        // By who joined: 3, 4 or 5 rooms a side, 5, 7 or 9 minutes to seek.
+        expect(catalog.playSeconds(fresh, 4)).toBe(90 + 5 * 60);
+        expect(catalog.playSeconds(fresh, 12)).toBe(90 + 7 * 60);
+        expect(catalog.playSeconds(fresh, 30)).toBe(90 + 9 * 60);
+        // A size chosen by hand wins over the count.
+        expect(catalog.playSeconds(seek({ house: "large" }), 2)).toBe(90 + 9 * 60);
+        // Before anybody joined, the largest it may grow to: what the screen and the draw plan for.
+        expect(catalog.runMinutes(fresh)).toBe(Math.ceil((90 + 9 * 60) / 60));
+        expect(catalog.runMinutes(seek({ house: "small" }))).toBe(Math.ceil((90 + 5 * 60) / 60));
+        // Set by hand: those minutes to seek, after the hiding.
+        const set = seek({ seekMinutes: 12, hideSeconds: 60 });
+        expect(catalog.playSeconds(set, 30)).toBe(60 + 12 * 60);
+        expect(catalog.presetSchema.safeParse(seek({ seekMinutes: 0 })).success).toBe(false);
+        expect(catalog.presetSchema.safeParse(seek({ seekMinutes: 61 })).success).toBe(false);
+        // Every other kind plays its minutes.
+        expect(catalog.playSeconds(catalog.newPreset("spleef", "s"))).toBe(
+            catalog.newPreset("spleef", "s").minutes * 60
+        );
+    });
+
+    it("moves a saved one to automatic only while it is on the old default length", () => {
+        const old = (minutes: number, hideSeconds = 75) => {
+            const preset = seek({ hideSeconds }, minutes);
+            const { seekMinutes: _gone, ...options } = preset.options;
+            return { ...preset, options } as unknown as Seek;
+        };
+        expect(read(old(7), 9).seekMinutes).toBe("auto");
+        // A length somebody chose keeps its whole length: the hiding comes off it.
+        expect(read(old(15), 9).seekMinutes).toBe(Math.round((15 * 60 - 75) / 60));
+        expect(read(old(3, 45), 7).seekMinutes).toBe(2);
+        expect(read(old(60, 15), 9).seekMinutes).toBe(catalog.SEEK_MINUTES.max);
+        // Saved since: whatever it says is kept.
+        expect(read(seek({ seekMinutes: 4 }, 7), catalog.DEFAULTS_VERSION).seekMinutes).toBe(4);
+        expect(read(old(15), catalog.DEFAULTS_VERSION).seekMinutes).toBe("auto");
     });
 });
 
@@ -163,7 +378,9 @@ describe("where each event is played", () => {
                 "capture-the-flag",
                 "hide-and-seek",
                 "hot-potato",
-                "sky-wars"
+                "sky-wars",
+                "pillars",
+                "downhill-race"
             ])
         );
         for (const kind of ["supply-drop", "treasure-hunt", "waves", "village-defense"] as const)
@@ -204,7 +421,7 @@ describe("a parkour saved before it had shapes", () => {
         });
         expect(catalog.optionsSchemas.parkour.parse(old(20))).toMatchObject({
             jumps: 30,
-            shapes: ["rows", "tower"]
+            shapes: [...catalog.PARKOUR_SHAPES]
         });
         expect(catalog.optionsSchemas.parkour.parse(old(25)).jumps).toBe(25);
         // Saved since, with its shapes: twenty is a choice.
@@ -218,6 +435,31 @@ describe("a parkour saved before it had shapes", () => {
             false
         );
         expect(catalog.optionsSchemas.parkour.safeParse(old(61)).success).toBe(false);
+    });
+
+    it("takes every shape while it is still on the two that were the default, and keeps a choice", () => {
+        const saved = (options: Record<string, unknown>) =>
+            catalog.migratePreset({ ...catalog.newPreset("parkour", "p"), options }) as {
+                options: { shapes: readonly string[] };
+            };
+        const base = { place: { mode: "players" }, jumps: 30, difficulty: "medium", height: 30 };
+        expect(saved({ ...base, shapes: ["tower", "rows"] }).options.shapes).toEqual([
+            ...catalog.PARKOUR_SHAPES
+        ]);
+        expect(saved(base).options.shapes).toEqual([...catalog.PARKOUR_SHAPES]);
+        // Chosen since: kept, the old two included.
+        expect(
+            saved({ ...base, shapes: ["rows", "tower"], shapesRevision: 2 }).options.shapes
+        ).toEqual(["rows", "tower"]);
+        expect(saved({ ...base, shapes: ["rows"] }).options.shapes).toEqual(["rows"]);
+        expect(saved({ ...base, shapes: ["rows", "tower", "line"] }).options.shapes).toEqual([
+            "rows",
+            "tower",
+            "line"
+        ]);
+        // Read once, it is marked: what is saved back keeps whatever is chosen next.
+        const read = catalog.optionsSchemas.parkour.parse({ ...base, shapes: ["rows", "tower"] });
+        expect(read).toMatchObject({ shapesRevision: 2 });
     });
 
     it("keeps a race already running on the twenty jumps its course was built with", () => {
@@ -240,7 +482,8 @@ describe("a parkour saved before it had shapes", () => {
 describe("the stored settings", () => {
     it("give a server that never opened the screen one of every event", () => {
         const read = catalog.readEventsConfig({}, "Europe/Madrid");
-        expect(read.presets.map((one) => one.kind)).toEqual([...catalog.EVENT_KINDS]);
+        expect(read.presets.map((one) => one.kind)).toEqual([...catalog.OFFERED_KINDS]);
+        expect(read.presets.map((one) => one.kind)).not.toContain("boat-race");
         expect(read.settings.timezone).toBe("Europe/Madrid");
         expect(read.settings.random.enabled).toBe(false);
         expect(catalog.eventsConfigSchema.safeParse(read).success).toBe(true);
@@ -347,6 +590,33 @@ describe("who counts as playing", () => {
         expect(plan.activePlayers(turned, 5, 60_000)).toHaveLength(1);
     });
 
+    it("is not somebody moving about in creative or spectator", () => {
+        const first = plan.observe(new Map(), still, facing, 0);
+        const moved = [{ name: "Ana", x: 14, y: 64, z: 10 }];
+        for (const [mode, counts] of [
+            [0, true],
+            [1, false],
+            [2, true],
+            [3, false]
+        ] as const) {
+            const seen = plan.observe(first, moved, facing, 60_000, {
+                modes: new Map([["Ana", mode]])
+            });
+            expect(plan.activePlayers(seen, 5, 60_000)).toHaveLength(counts ? 1 : 0);
+        }
+        // A mode that could not be read this time keeps the last one.
+        const creative = plan.observe(first, moved, facing, 60_000, {
+            modes: new Map([["Ana", 1]])
+        });
+        const unread = plan.observe(
+            creative,
+            [{ name: "Ana", x: 20, y: 64, z: 10 }],
+            facing,
+            90_000
+        );
+        expect(plan.activePlayers(unread, 5, 90_000)).toHaveLength(0);
+    });
+
     it("is not somebody standing still past the idle time", () => {
         const first = plan.observe(new Map(), still, facing, 0);
         const moved = plan.observe(first, [{ name: "Ana", x: 14, y: 64, z: 10 }], facing, 60_000);
@@ -433,6 +703,19 @@ describe("the random draw", () => {
         active: 3,
         random: always(0)
     };
+
+    it("starts its wait again after an event it did not draw", () => {
+        const gap = 60 * 60_000;
+        // Due in ten minutes; an event pressed on now ends in thirty: a whole
+        // gap after that end, not ten minutes from now.
+        expect(plan.rearmed(on, at("19:10"), at("19:30"), gap)).toBe(at("20:30"));
+        // Already further off than that: left where it was.
+        expect(plan.rearmed(on, at("21:00"), at("19:30"), gap)).toBe(at("21:00"));
+        // Not armed yet, or switched off: the draw arms itself on its next look.
+        expect(plan.rearmed(on, null, at("19:30"), gap)).toBeNull();
+        const off = settings({ random: { ...on.random, enabled: false } });
+        expect(plan.rearmed(off, at("19:10"), at("19:30"), gap)).toBe(at("19:10"));
+    });
 
     it("arms itself a gap away rather than starting on the spot", () => {
         const decided = plan.decideRandom({ ...base, nextRandomAt: null, now: at("19:00") });
@@ -901,7 +1184,7 @@ describe("what the draw can pick now", () => {
         });
         expect(choices.map((one) => one.preset.id)).toEqual(["fish"]);
         expect(skipped.map((one) => [one.presetId, english(one.reason)])).toEqual([
-            ["duel", "Waiting for 2 active players (1 now)"],
+            ["duel", "Waiting for 2 active players, with somebody in the Overworld (1 now)"],
             ["quiz", "Switched off"]
         ]);
     });
@@ -985,6 +1268,52 @@ describe("fights and worlds", () => {
         expect(
             plan.playersFor(catalog.newPreset("mining-rush", "m"), moved, 5, 60_000)
         ).toHaveLength(1);
+    });
+
+    it("counts players in the Nether for an event in the sky, placed by the Overworld's", () => {
+        const both = [...here, { name: "Bo", x: 0, y: 64, z: 0 }];
+        const turned = new Map([...facing, ["Bo", { yaw: 0, pitch: 0 }]]);
+        const nether = (dimensions: Map<string, string>) => {
+            const first = plan.observe(new Map(), both, turned, 0, { dimensions });
+            const moved = both.map((one) => ({ ...one, x: 9 }));
+            return plan.observe(first, moved, turned, 60_000);
+        };
+        const mixed = nether(
+            new Map([
+                ["Ana", "minecraft:the_nether"],
+                ["Bo", "minecraft:overworld"]
+            ])
+        );
+        const allAway = nether(
+            new Map([
+                ["Ana", "minecraft:the_nether"],
+                ["Bo", "minecraft:the_end"]
+            ])
+        );
+        const parkour = catalog.newPreset("parkour", "p");
+        const duel = catalog.newPreset("team-duel", "d");
+        const arenaBoss = catalog.newPreset("world-boss", "b");
+        const skyBoss = { ...arenaBoss, options: { ...arenaBoss.options, arena: true } };
+        const landBoss = { ...arenaBoss, options: { ...arenaBoss.options, arena: false } };
+        for (const sky of [parkour, duel, skyBoss] as catalog.EventPreset[]) {
+            expect(catalog.needsOverworld(sky)).toBe(false);
+            expect(plan.playersFor(sky, mixed, 5, 60_000)).toHaveLength(2);
+            // Nobody in the Overworld to place it near: nobody can play it.
+            expect(plan.playersFor(sky, allAway, 5, 60_000)).toHaveLength(0);
+            // And the waiting line says so, rather than that nobody is active.
+            expect(catalog.countedWhere(sky)).toBe("sky");
+        }
+        const fixed = {
+            ...parkour,
+            options: { ...parkour.options, place: { mode: "fixed", x: 0, z: 0 } }
+        } as catalog.EventPreset;
+        expect(plan.playersFor(fixed, allAway, 5, 60_000)).toHaveLength(2);
+        expect(catalog.countedWhere(fixed)).toBe("no");
+        expect(catalog.countedWhere(landBoss as catalog.EventPreset)).toBe("yes");
+        expect(catalog.countedWhere(catalog.newPreset("gathering", "g"))).toBe("no");
+        // On the land, the Nether still does not count.
+        expect(catalog.needsOverworld(landBoss as catalog.EventPreset)).toBe(true);
+        expect(plan.playersFor(landBoss as catalog.EventPreset, mixed, 5, 60_000)).toHaveLength(1);
     });
 });
 
@@ -1077,5 +1406,118 @@ describe("who an event still holds", () => {
         } as unknown as stored.EventState;
         expect([...stored.owedNames(state)]).toEqual(["ben"]);
         expect([...stored.heldNames(state)].sort()).toEqual(["ana", "ben"]);
+    });
+});
+
+describe("a duel or a capture the flag saved when players were sent back at a few hearts", () => {
+    it("still reads, the hearts dropped: a player is out by dying", () => {
+        const read = catalog.readEventsConfig({
+            [catalog.EVENTS_KEY]: {
+                presets: [
+                    {
+                        ...catalog.newPreset("team-duel", "duel"),
+                        options: { kit: "iron", downHearts: 2 }
+                    },
+                    {
+                        ...catalog.newPreset("capture-the-flag", "flag"),
+                        options: { captures: 2, downHearts: 4 }
+                    }
+                ]
+            }
+        });
+        expect(read.presets.slice(0, 2).map((one) => one.id)).toEqual(["duel", "flag"]);
+        expect(read.presets[0]!.options).toMatchObject({ kit: "iron" });
+        for (const preset of read.presets.slice(0, 2))
+            expect(preset.options).not.toHaveProperty("downHearts");
+    });
+});
+
+describe("the king of the ring's size", () => {
+    const ring = (radius: number, fistsOnly: boolean) => {
+        const preset = catalog.newPreset("king-of-the-hill", "ring");
+        return { ...preset, options: { ...preset.options, radius, fistsOnly } };
+    };
+    const read = (defaults: number, radius: number, fistsOnly = true) =>
+        (
+            catalog
+                .readEventsConfig({
+                    [catalog.EVENTS_KEY]: {
+                        presets: [ring(radius, fistsOnly)],
+                        settings: { defaults }
+                    }
+                })
+                .presets.find((one) => one.id === "ring")!
+                .options as catalog.EventOptions<"king-of-the-hill">
+        ).radius;
+
+    it("is ten across now, the old six brought up once, a size chosen since kept", () => {
+        expect(catalog.RING_RADIUS).toBe(10);
+        expect(
+            (
+                catalog.newPreset("king-of-the-hill", "x")
+                    .options as catalog.EventOptions<"king-of-the-hill">
+            ).radius
+        ).toBe(10);
+        expect(read(9, 6)).toBe(10);
+        expect(read(9, 8)).toBe(8);
+        expect(read(9, 6, false)).toBe(6);
+        expect(read(catalog.DEFAULTS_VERSION, 6)).toBe(6);
+    });
+});
+
+describe("a pillars game's pace", () => {
+    type Pillars = catalog.EventPreset & { options: catalog.EventOptions<"pillars"> };
+    const pillars = (interval: number, voidAfter: number, minutes: number) => {
+        const preset = catalog.newPreset("pillars", "pillars") as Pillars;
+        return {
+            ...preset,
+            minutes,
+            options: { ...preset.options, interval, voidAfter }
+        } as Pillars;
+    };
+    const read = (preset: Pillars, defaults: number) =>
+        catalog
+            .readEventsConfig({
+                [catalog.EVENTS_KEY]: { presets: [preset], settings: { defaults } }
+            })
+            .presets.find((one) => one.id === "pillars")! as Pillars;
+
+    it("gives a new one the quicker pace", () => {
+        const fresh = catalog.newPreset("pillars", "x") as Pillars;
+        expect(fresh.options.interval).toBe(4);
+        expect(fresh.options.voidAfter).toBe(2);
+        expect(catalog.DEFAULT_MINUTES.pillars).toBe(5);
+    });
+
+    it("brings one saved on the old pace up to the new one, once", () => {
+        const moved = read(pillars(7, 4, 10), 14);
+        expect(moved.options.interval).toBe(4);
+        expect(moved.options.voidAfter).toBe(2);
+        expect(moved.minutes).toBe(5);
+        expect(catalog.presetSchema.safeParse(moved).success).toBe(true);
+    });
+
+    it("keeps every value the operator changed, value by value", () => {
+        const mixed = read(pillars(10, 4, 8), 14);
+        expect(mixed.options.interval).toBe(10);
+        expect(mixed.options.voidAfter).toBe(2);
+        expect(mixed.minutes).toBe(8);
+        const other = read(pillars(7, 6, 10), 14);
+        expect(other.options.interval).toBe(4);
+        expect(other.options.voidAfter).toBe(6);
+        expect(other.minutes).toBe(5);
+        expect(read(pillars(7, 0, 12), 14).options.voidAfter).toBe(0);
+    });
+
+    it("leaves alone one saved since, even on the old values", () => {
+        const kept = read(pillars(7, 4, 10), catalog.DEFAULTS_VERSION);
+        expect(kept.options.interval).toBe(7);
+        expect(kept.options.voidAfter).toBe(4);
+        expect(kept.minutes).toBe(10);
+    });
+
+    it("touches no other kind", () => {
+        const preset = catalog.newPreset("sky-wars", "sky");
+        expect(catalog.toPillarsPace(preset)).toBe(preset);
     });
 });

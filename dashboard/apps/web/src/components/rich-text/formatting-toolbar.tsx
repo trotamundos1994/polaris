@@ -6,7 +6,7 @@
  * A comment gets the bar over a selection and nothing else, because a comment
  * is a few lines and a row of controls over it would be bigger than what is
  * written. A document is the opposite: somebody writes in it for an hour, and
- * the controls a word processor has always had - the font, the size, the colour,
+ * the controls a word processor has always had - the font, the size, the color,
  * the alignment, the lists, a table - have to be somewhere they can be found
  * without first selecting something.
  *
@@ -25,6 +25,7 @@ import { useState, type ReactNode } from "react";
 import { MAX_INDENT, indentLevel } from "./document-schema";
 import type { NamespaceKey } from "@/lib/i18n/types";
 import { useTranslations } from "@/components/i18n/i18n-provider";
+import { FONT_FAMILIES } from "@/lib/font-families";
 import {
     AlignCenter,
     AlignJustify,
@@ -67,32 +68,25 @@ import {
     DropdownMenuSubTrigger,
     DropdownMenuTrigger,
     Input,
-    Select
+    Select,
+    useResetOnOpen
 } from "@polaris/ui";
 
-/** The faces offered. Ones every operating system has, so a document set in one
- *  reads the same on the machine it is opened on. Proper names, never
- *  translated. */
-export const FONT_FAMILIES = [
-    "Arial",
-    "Georgia",
-    "Times New Roman",
-    "Verdana",
-    "Trebuchet MS",
-    "Courier New"
-] as const;
+/** The faces offered - kept with the rest of the app so a slide offers the
+ *  same ones. */
+export { FONT_FAMILIES };
 
 /** Sizes in points, the unit every word processor counts in. */
 export const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72] as const;
 
-/** A colour on offer, and the name it is read out under. */
-interface ColorChoice {
+/** A color on offer, and the name it is read out under. */
+export interface ColorChoice {
     value: string;
     label: NamespaceKey<"components">;
 }
 
-/** Text colours: a dark and a strong of each family, enough for emphasis and a
- *  colour key without a picker. */
+/** Text colors: a dark and a strong of each family, enough for emphasis and a
+ *  color key without a picker. */
 export const TEXT_COLORS: readonly ColorChoice[] = [
     { value: "#000000", label: "editor.toolbar.colors.black" },
     { value: "#4d5561", label: "editor.toolbar.colors.darkGray" },
@@ -442,7 +436,7 @@ export function FormattingToolbar({
             </div>
 
             {/* Everything, for a screen too narrow for the row. */}
-            <div className="ml-auto lg:hidden">
+            <div className="ms-auto lg:hidden">
                 <DropdownMenu>
                     <DropdownMenuTrigger asChild disabled={inert}>
                         <button
@@ -475,7 +469,7 @@ export function FormattingToolbar({
                             <DropdownMenuSubTrigger>
                                 {t("editor.toolbar.size")}
                             </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent className="max-h-72 overflow-y-auto overscroll-contain">
+                            <DropdownMenuSubContent className="max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] overflow-y-auto overscroll-contain">
                                 {sizeOptions.map((one) => (
                                     <Picked
                                         key={one.value || "default"}
@@ -668,8 +662,8 @@ function Picked({
     );
 }
 
-/** A colour, from a short palette or none at all. */
-function SwatchMenu({
+/** A color, from a short palette or none at all. */
+export function SwatchMenu({
     label,
     noneLabel,
     icon,
@@ -814,6 +808,10 @@ function AddressDialog({
     const tc = useTranslations("common");
     const [value, setValue] = useState("");
     const [touched, setTouched] = useState(false);
+    useResetOnOpen(kind !== null, () => {
+        setValue("");
+        setTouched(false);
+    });
     const address = kind ? safeAddress(value, kind) : null;
     const invalid = touched && value.trim() !== "" && address === null;
 

@@ -45,6 +45,9 @@
         "search": "Search by name",
         "searchLabel": "Search documents",
         "sortLabel": "How to order these",
+        "layoutLabel": "Show as",
+        "layoutGrid": "Grid with previews",
+        "layoutList": "List",
         "unstarred": "Unstarred",
         "starred": "Starred",
         "archived": "Archived",
@@ -110,7 +113,9 @@
     "docEditor": {
         "opening": "Opening",
         "saving": "Saving",
-        "thatDidNotSaveYour": "That did not save. Your work is still on screen - check your connection."
+        "thatDidNotSaveYour": "That did not save. Your work is still on screen - check your connection.",
+        "offline": "Saved on this device. Sends when Polaris is back.",
+        "retry": "Try again"
     },
     "export": {
         "thatCouldNotBeMade": "That could not be made. Try again in a moment.",
@@ -158,6 +163,7 @@
         "checkedOn": "Checked {date}"
     },
     "links": {
+        "openings": "How many openings",
         "theLinkIsOnYour": "The link is on your clipboard.",
         "copyItFromTheBox": "Copy it from the box above.",
         "thatLinkCouldNotBe": "That link could not be made.",
@@ -172,9 +178,6 @@
         "copyItNowItIs": "Copy it now. It is not shown again on its own, though you can ask for it.",
         "copy": "Copy",
         "whatItLetsThemDo": "What it lets them do",
-        "askForAPassword": "Ask for a password",
-        "whatTheyWillHaveTo": "What they will have to type",
-        "stopWorkingOnOptional": "Stop working on (optional)",
         "whatItIsForOnly": "What it is for (only you see this)",
         "theDesignReviewWithAcme": "The design review with Acme",
         "cancel": "Cancel",
@@ -223,7 +226,276 @@
         "duplicateSlide": "Duplicate slide",
         "present": "Present",
         "presenting": "Presenting",
-        "stopPresenting": "Stop presenting"
+        "stopPresenting": "Stop presenting",
+        "undo": "Undo last change",
+        "redo": "Redo last change",
+        "duplicateBox": "Duplicate",
+        "deleteBox": "Delete",
+        "shortcuts": "Keyboard shortcuts",
+        "clickToAddText": "Click to add text",
+        "canvas": "Slide {number}",
+        "resize": "Resize the box",
+        "counter": "{at} of {total}",
+        "newSlide": "New slide",
+        "deleteSlide": "Delete slide",
+        "moveUp": "Move up",
+        "moveDown": "Move down",
+        "slideMenu": "Slide options",
+        "slideNumber": "Slide {number}",
+        "slideList": "All slides",
+        "presentOptions": "More ways to present",
+        "fromStart": "From the beginning",
+        "fromHere": "From this slide",
+        "previous": "Previous slide",
+        "next": "Next slide",
+        "exitFullScreen": "Leave the full-screen view",
+        "fullScreen": "Show full screen",
+        "endOfShow": "End of the presentation",
+        "endHint": "Click or press any key to leave.",
+        "lineEnd": "Drag to move this end",
+        "shapes": {
+            "rect": "Rectangle",
+            "rounded": "Rounded rectangle",
+            "ellipse": "Oval",
+            "triangle": "Triangle",
+            "diamond": "Diamond",
+            "arrowRight": "Right arrow",
+            "line": "Line",
+            "arrow": "Arrow"
+        },
+        "image": {
+            "insert": "Image",
+            "name": "Image",
+            "notAPicture": "That file is not an image.",
+            "tooLarge": "That image is too large to add to a slide.",
+            "unreadable": "That image could not be read."
+        },
+        "format": {
+            "fontSize": "Font size",
+            "smaller": "Decrease font size",
+            "bigger": "Increase font size",
+            "bold": "Bold",
+            "italic": "Italic",
+            "underline": "Underline",
+            "textColor": "Text color",
+            "automatic": "Automatic",
+            "align": "Align",
+            "aligns": {
+                "left": "Align left",
+                "center": "Center",
+                "right": "Align right"
+            },
+            "valign": "Vertical align",
+            "valigns": {
+                "top": "Top",
+                "middle": "Middle",
+                "bottom": "Bottom"
+            },
+            "bulletList": "Bulleted list",
+            "numberedList": "Numbered list",
+            "fill": "Fill color",
+            "noFill": "Transparent",
+            "border": "Border color",
+            "noBorder": "No border",
+            "borderWeight": "Border weight",
+            "lineColor": "Stroke color",
+            "lineWeight": "Stroke weight",
+            "points": "{points} pt",
+            "arrange": "Arrange",
+            "arranges": {
+                "front": "Bring to front",
+                "forward": "Bring forward",
+                "backward": "Send backward",
+                "back": "Send to back"
+            },
+            "font": "Font",
+            "themeFont": "Theme font",
+            "alignBoxes": "Align objects",
+            "alignBoxesTo": {
+                "left": "Align left",
+                "center": "Align center",
+                "right": "Align right",
+                "top": "Align top",
+                "middle": "Align middle",
+                "bottom": "Align bottom"
+            },
+            "distributeAcross": "Distribute horizontally",
+            "distributeDown": "Distribute vertically",
+            "group": "Group",
+            "ungroup": "Ungroup"
+        },
+        "notes": {
+            "title": "Speaker notes",
+            "placeholder": "Click to add speaker notes"
+        },
+        "presenter": {
+            "title": "Presenter view",
+            "elapsed": "Time since the start",
+            "pause": "Pause the timer",
+            "resume": "Resume the timer",
+            "reset": "Reset the timer",
+            "openAudience": "Open audience window",
+            "showAudience": "Show audience window",
+            "current": "Current slide",
+            "nextUp": "Up next",
+            "smallerNotes": "Smaller notes",
+            "largerNotes": "Larger notes",
+            "noNotes": "No speaker notes on this slide."
+        },
+        "audience": {
+            "title": "Audience view"
+        },
+        "clickToAddTitle": "Click to add title",
+        "clickToAddSubtitle": "Click to add subtitle",
+        "design": {
+            "background": "Background",
+            "themeBackground": "Theme background",
+            "everySlide": "Use on every slide",
+            "layout": "Layout",
+            "newSlideLayout": "Choose a layout",
+            "theme": "Theme",
+            "headingFont": "Heading font",
+            "bodyFont": "Body font"
+        },
+        "layouts": {
+            "title": "Title slide",
+            "titleBody": "Title and body",
+            "twoColumns": "Two columns",
+            "section": "Section header",
+            "titleOnly": "Title only",
+            "blank": "Blank"
+        },
+        "themes": {
+            "light": "Simple light",
+            "dark": "Simple dark",
+            "paper": "Paper",
+            "ocean": "Ocean",
+            "forest": "Forest",
+            "sunset": "Sunset",
+            "typewriter": "Typewriter"
+        },
+        "table": {
+            "insert": "Table",
+            "name": "Table",
+            "size": "Table size",
+            "sizeOf": "{cols} x {rows}",
+            "rowsAndColumns": "Rows and columns",
+            "rowAbove": "Insert row above",
+            "rowBelow": "Insert row below",
+            "columnLeft": "Insert column left",
+            "columnRight": "Insert column right",
+            "deleteRow": "Delete row",
+            "deleteColumn": "Delete column",
+            "headerRow": "Header row",
+            "bandedRows": "Banded rows",
+            "headerColor": "Header fill color",
+            "columnWidth": "Drag to resize the column"
+        },
+        "chart": {
+            "insert": "Chart",
+            "name": "Chart",
+            "kind": "Type of chart",
+            "kinds": {
+                "column": "Column",
+                "bar": "Bar",
+                "line": "Line",
+                "area": "Area",
+                "pie": "Pie"
+            },
+            "editData": "Edit data",
+            "legend": "Legend",
+            "labels": "Data labels",
+            "dataTitle": "Edit chart data",
+            "dataHint": "Type the numbers behind the chart. Each column is a series; each row is a category.",
+            "category": "Category",
+            "categoryN": "Category {number}",
+            "seriesN": "Series {number}",
+            "seriesName": "Name of series {number}",
+            "categoryName": "Name of category {number}",
+            "valueOf": "{series} for {category}",
+            "addSeries": "Series",
+            "addCategory": "Category",
+            "removeSeries": "Remove series",
+            "removeCategory": "Remove category",
+            "notANumber": "Type a number, such as 12 or 4.5.",
+            "fixTheNumbers": "Some values are not numbers yet. Fix them to see the chart.",
+            "pieFirstSeries": "A pie chart shows the first series only.",
+            "other": "Other",
+            "cancel": "Cancel",
+            "save": "Save"
+        },
+        "motion": {
+            "title": "Motion",
+            "play": "Play slide",
+            "stop": "Stop",
+            "close": "Close motion",
+            "transition": "Slide transition",
+            "speed": "Speed",
+            "applyToAll": "Apply to all slides",
+            "animations": "Animations",
+            "add": "Add",
+            "chooseFirst": "Choose something on the slide first",
+            "emptyChoose": "Choose something on the slide, then add an animation to it.",
+            "emptyAdd": "Add an animation to what is chosen.",
+            "group": "Group of {count}",
+            "step": "Click {number}",
+            "earlier": "Play earlier",
+            "later": "Play later",
+            "remove": "Remove animation",
+            "effect": "Effect",
+            "trigger": "Starts",
+            "duration": "Duration (s)",
+            "delay": "Delay (s)",
+            "secondsRange": "Type seconds from {min} to {max}.",
+            "transitions": {
+                "none": "None",
+                "fade": "Fade",
+                "push": "Push",
+                "wipe": "Wipe",
+                "split": "Split",
+                "cover": "Cover",
+                "pull": "Uncover",
+                "circle": "Circle",
+                "zoom": "Zoom",
+                "random": "Random"
+            },
+            "speeds": {
+                "fast": "Fast",
+                "med": "Medium",
+                "slow": "Slow"
+            },
+            "triggers": {
+                "onClick": "On click",
+                "withPrev": "With previous",
+                "afterPrev": "After previous"
+            },
+            "classes": {
+                "entrance": "Entrance",
+                "emphasis": "Emphasis",
+                "exit": "Exit"
+            },
+            "effects": {
+                "appear": "Appear",
+                "fade": "Fade in",
+                "flyIn": "Fly in from bottom",
+                "wipe": "Wipe from bottom",
+                "wipeDown": "Wipe from top",
+                "splitIn": "Split",
+                "bounce": "Bounce",
+                "flipIn": "Flip",
+                "zoom": "Zoom in",
+                "pulse": "Pulse",
+                "spin": "Spin",
+                "grow": "Grow",
+                "teeter": "Teeter",
+                "disappear": "Disappear",
+                "fadeOut": "Fade out",
+                "flyOut": "Fly out to bottom",
+                "wipeOut": "Wipe away",
+                "shrink": "Shrink and turn",
+                "zoomOut": "Zoom out"
+            }
+        }
     },
     "positioning": {
         "twoThingsToMeasure": "Two things to measure",
@@ -281,7 +553,7 @@
             "failed": "Google Drive couldn't be linked. Try again."
         },
         "errors": {
-            "no-client": "Google isn't connected to this Polaris yet. An administrator can add it under Integrations.",
+            "no-client": "Google Drive isn't set up here yet. Ask an administrator.",
             "no-account": "That Google account isn't linked anymore. Link it again.",
             "relink": "Google needs you to link this account again before it shares Drive files.",
             "not-supported": "Only Google Docs and Sheets can be opened and saved here.",
@@ -289,8 +561,101 @@
             "not-found": "That file isn't there anymore, or this account can't see it.",
             "denied": "Google refused. Check the file is shared with this account.",
             "failed": "Google didn't answer. Try again in a moment.",
-            "api-off": "The Google Drive API is off in this Polaris's Google project. An administrator can switch it on under Integrations.",
+            "api-off": "Google Drive isn't available here right now. An administrator has been told.",
             "busy": "Google is busy right now. Try again in a minute."
+        }
+    },
+    "sheetMenu": {
+        "items": {
+            "copy": "Copy",
+            "cut": "Cut",
+            "paste": "Paste",
+            "copySpecial": "Copy special",
+            "pasteSpecial": "Paste special",
+            "pasteValue": "Values only",
+            "pasteFormat": "Formatting only",
+            "pasteColWidth": "Column widths only",
+            "pasteBesidesBorder": "All except borders",
+            "copyFormula": "Formulas only",
+            "pasteFormula": "Formulas only",
+            "clear": "Clear",
+            "clearContent": "Clear contents",
+            "clearFormat": "Clear formatting",
+            "clearAll": "Clear all",
+            "textToNumber": "Convert to number",
+            "insert": "Insert",
+            "delete": "Delete",
+            "shiftLeft": "Shift cells to the left",
+            "shiftUp": "Shift cells upwards",
+            "shiftRight": "Shift cells to the right",
+            "shiftDown": "Shift cells downwards",
+            "deleteRows": "Delete selected rows",
+            "deleteColumns": "Delete selected columns",
+            "hideRows": "Hide selected rows",
+            "hideColumns": "Hide selected columns",
+            "showRows": "Show hidden rows",
+            "showColumns": "Show hidden columns",
+            "fitContent": "Fit to contents",
+            "freeze": "Freeze",
+            "freezeFirstRow": "Freeze first row",
+            "freezeFirstColumn": "Freeze first column",
+            "unfreeze": "Unfreeze panes",
+            "protectRange": "Protect range",
+            "addProtection": "Add protection",
+            "editProtection": "Edit protection",
+            "removeProtection": "Remove protection",
+            "protectedRanges": "All protected ranges",
+            "deleteSheet": "Delete",
+            "duplicateSheet": "Duplicate",
+            "renameSheet": "Rename",
+            "tabColor": "Change color",
+            "hideSheet": "Hide",
+            "unhideSheet": "Unhide",
+            "protectSheet": "Protect sheet",
+            "unprotectSheet": "Unprotect sheet",
+            "sheetPermissions": "Sheet permissions"
+        },
+        "count": {
+            "rowsAbove": {
+                "before": "Insert",
+                "after": "rows above"
+            },
+            "rowsBelow": {
+                "before": "Insert",
+                "after": "rows below"
+            },
+            "columnsLeft": {
+                "before": "Insert",
+                "after": "columns to the left"
+            },
+            "columnsRight": {
+                "before": "Insert",
+                "after": "columns to the right"
+            },
+            "columnWidth": {
+                "before": "Set column width",
+                "after": "px"
+            },
+            "rowHeight": {
+                "before": "Set row height",
+                "after": "px"
+            }
+        },
+        "freezeToRow": "Freeze up to row {row}",
+        "freezeToColumn": "Freeze up to column {column}",
+        "freezeToCell": "Freeze up to {cell}",
+        "noColor": "No color",
+        "colors": {
+            "blue": "Blue",
+            "teal": "Teal",
+            "green": "Green",
+            "yellow": "Yellow",
+            "orange": "Orange",
+            "red": "Red",
+            "pink": "Pink",
+            "violet": "Violet",
+            "slate": "Slate",
+            "black": "Black"
         }
     }
 }

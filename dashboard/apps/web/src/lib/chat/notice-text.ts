@@ -33,7 +33,9 @@ export type ChatNoticeKind =
     | "timedOut"
     | "missedCall"
     | "callStarted"
-    | "callUnanswered";
+    | "callUnanswered"
+    | "silencedCall"
+    | "pinned";
 
 /** Somebody a notice names. */
 export interface NoticePerson {
@@ -67,6 +69,11 @@ function label(name: string): string {
 
 function mention(person: NoticePerson): string {
     return `[${label(person.name)}](polaris:user/${person.id})`;
+}
+
+/** A person as a notice names them, for a line worded elsewhere. */
+export function noticeMention(person: NoticePerson): string {
+    return mention(person);
 }
 
 /**
@@ -108,10 +115,20 @@ export function noticeBody(
             return `${who} called - no answer`;
         case "callStarted":
             return `${who} started a call`;
+        case "pinned":
+            // The message itself is in the bar above the conversation, which is
+            // where the line points people.
+            return `${who} pinned a message`;
         case "callUnanswered":
             // Follows the line that said the call started, which already names
             // who rang.
             return "Nobody answered the call";
+        case "silencedCall":
+            // A call the person's "who can call you" kept from ringing. Written
+            // down rather than dropped, so somebody with a real reason to call
+            // is not lost: the line stays in the conversation without a sound.
+            // The caller was already told they cannot call, so it leaks nothing.
+            return `${who} called - silenced`;
     }
 }
 
@@ -158,7 +175,7 @@ export type NoticePart =
  * mention.
  *
  * The reader is "you", which is what every messenger does and what stops
- * somebody being told their own name did something. Capitalised in the first
+ * somebody being told their own name did something. Capitalized in the first
  * position and not after it, because the first mention in each of these
  * sentences is its subject: "You added Grace", "Grace added you".
  */
@@ -203,4 +220,43 @@ export function renderNotice(
 /** The plain text of parts already read from a notice. */
 export function noticeString(parts: readonly NoticePart[]): string {
     return parts.map((part) => ("text" in part ? part.text : part.name)).join("");
+}
+
+/**
+ * A notice as the quote line over a reply to it carries it: the sentence this
+ * reader sees, cut to one line. Its own cut rather than the Markdown excerpt,
+ * because what `renderNotice` returns is already plain text - a name with an
+ * asterisk in it is a name, not emphasis.
+ */
+export function noticeExcerpt(
+    body: string,
+    names: ReadonlyMap<string, string>,
+    viewerId: string | null,
+    max: number
+): string {
+    const flat = renderNotice(body, names, viewerId).replace(/\s+/g, " ").trim();
+    if (flat.length <= max) return flat;
+    const cut = flat.slice(0, max);
+    const lastSpace = cut.lastIndexOf(" ");
+    return `${(lastSpace > max / 2 ? cut.slice(0, lastSpace) : cut).trimEnd()}...`;
+}
+
+/** Whether a conversation's encryption line says it started or stopped (`e2ee/sealing-notice.ts`). */
+export type SealingNotice = "on" | "off";
+
+/**
+ * The stored bodies of the encryption lines. Fixed English sentences, as every
+ * notice here is stored, and matched exactly by the screen (`NoticeText`), which
+ * draws each in the reader's language instead.
+ */
+export const SEALING_NOTICE_BODIES: Readonly<Record<SealingNotice, string>> = {
+    on: "Messages in this chat are now end-to-end encrypted",
+    off: "Messages in this chat are no longer end-to-end encrypted"
+};
+
+/** Which encryption line a system row's body is, or null for any other. */
+export function sealingNoticeOf(body: string): SealingNotice | null {
+    if (body === SEALING_NOTICE_BODIES.on) return "on";
+    if (body === SEALING_NOTICE_BODIES.off) return "off";
+    return null;
 }

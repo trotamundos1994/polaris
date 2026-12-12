@@ -31,11 +31,13 @@ import { type GameId, GAMES } from "@polaris/core";
 import { useGameText, useSchemaText } from "./game-text";
 import Link from "next/link";
 import * as list from "./list";
-import { useRouter } from "next/navigation";
-import { rowClickIntent } from "../lib/row-open";
+import { useRouter, useSearchParams } from "next/navigation";
 import { GameLogo } from "../components/game-picker";
 import { NewServerDialog } from "./new-server-dialog";
+import { DnsLeftoversNotice } from "./dns-leftovers-notice";
+import { CopyStatus, DuplicateServerDialog } from "./duplicate-parts";
 import { useGamePresence } from "../components/use-game-presence";
+import { requestPower } from "../components/power-request";
 import type { GameServerFacts, GameServerLive } from "../lib/games-service";
 import {
     useCallback,
@@ -49,9 +51,8 @@ import {
 import {
     deleteGameServerAction,
     installGameServersAction,
-    redeployGameServerAction,
-    setGameServerPrefAction,
-    setGameServerRunningAction
+    retryDuplicateAction,
+    setGameServerPrefAction
 } from "./actions";
 import {
     Archive,
@@ -60,6 +61,7 @@ import {
     ArrowUp,
     ArrowUpDown,
     Copy,
+    CopyPlus,
     ExternalLink,
     FolderOpen,
     Gamepad2,
@@ -67,6 +69,7 @@ import {
     Play,
     Plus,
     RefreshCw,
+    RotateCcw,
     Search,
     Square,
     Star,
@@ -87,11 +90,19 @@ import {
     ContextMenuSeparator,
     ContextMenuTrigger,
     Input,
+    MenuShortcut,
     PageHeader,
     Select,
-    Skeleton
+    Skeleton,
+    ShortcutHint,
+    rowClickIntent,
+    shortcutPressed,
+    pollWhileVisible,
+    useOptimisticValue,
+    useToast
 } from "@polaris/ui";
 import { hostUi } from "@polaris/app-host/client";
+import { writeClipboardText } from "@polaris/ui/clipboard";
 
 const { relativeTime } = hostUi.relativeTime;
 const { CopyButton } = hostUi.copyButton;
@@ -105,6 +116,13 @@ const { mergeUnchanged } = hostUi.structuralMerge;
  *  arrives on the live stream, which pushes it as it changes. This is also the
  *  backstop if that stream cannot be held open at all. */
 const POLL_MS = 20000;
+
+/** How long a row that was just started keeps saying Starting while the live
+ *  reading still has its container down from before the start. */
+const SETTLE_MS = 60_000;
+
+/** How often a list with a copy in progress re-reads it. */
+const COPY_POLL_MS = 4000;
 
 /** How old a kept reading of the table may be and still paint first on a revisit. */
 const KEPT_ROWS_MS = 24 * 3_600_000;
@@ -177,6 +195,10 @@ export function GamesView({
     // down takes a moment, and a row that sits there until the next poll reads as
     // a button that did nothing.
     const [removed, setRemoved] = useState<string[]>([]);
+    // The server the duplicate dialog is copying. Opened from a row, or from the
+    // server's own page, which links here with `?duplicate=<id>`.
+    const [duplicating, setDuplicating] = useState<{ id: string; name: string } | null>(null);
+    const searchParams = useSearchParams();
     // Stars and archivings this tab has just made, laid over what the page was
     // rendered with. Starring is a click on a row's own icon and has to land on
     // the row, not a page later.
@@ -291,6 +313,37 @@ export function GamesView({
             ),
         [shelf, query, gameFilter, statusFilter, sortKey, sortDir]
     );
+    // A server's own page sends people here to duplicate it; the dialog opens on
+    // arrival and the address is put back, so a reload does not open it again.
+    const askedToDuplicate = searchParams?.get("duplicate") ?? null;
+    useEffect(() => {
+        if (!askedToDuplicate) return;
+        const server = servers.find((candidate) => candidate.id === askedToDuplicate);
+        if (server?.duplicate?.allowed) setDuplicating({ id: server.id, name: server.name });
+        else if (server) setError(duplicateRefusal(server));
+        router.replace("/game-servers");
+        // Only when the address asks; the list moving under it is not a request.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [askedToDuplicate]);
+
+    // While a copy is being made its row is the only place that says how far it
+    // has got, so the page re-reads it on a short beat until none is left.
+    const copying = servers.some((server) => server.copy && server.copy.stage !== "failed");
+    useEffect(() => {
+        if (!copying) return;
+        return pollWhileVisible(() => router.refresh(), COPY_POLL_MS);
+    }, [copying, router]);
+
+    function duplicateRefusal(server: list.GameServerSeed): string {
+        return server.duplicate && !server.duplicate.allowed
+            ? t(
+                  server.duplicate.reason === "cannot-create"
+                      ? "duplicate.cannotCreate"
+                      : "duplicate.notOwner"
+              )
+            : t("duplicate.couldNotStart");
+    }
+
     const filtering = query.trim().length > 0 || gameFilter !== "" || statusFilter !== "";
 
     function run(action: () => Promise<{ error?: string }>): void {
@@ -315,14 +368,13 @@ export function GamesView({
         const before = { favorite: server.favorite, archived: server.archived };
         setPrefs((held) => new Map(held).set(server.id, { ...before, ...patch }));
         setError(null);
-        startTransition(async () => {
-            const result = await setGameServerPrefAction(server.id, patch);
-            if (result.error) {
-                setPrefs((held) => new Map(held).set(server.id, before));
-                setError(result.error);
-                return;
-            }
-            router.refresh();
+        // Not a page-wide transition: that held every button on every row disabled
+        // until a whole re-render of the page came back. The row already shows the
+        // change, and the action revalidates the page on its own.
+        void setGameServerPrefAction(server.id, patch).then((result) => {
+            if (!result.error) return;
+            setPrefs((held) => new Map(held).set(server.id, before));
+            setError(result.error);
         });
     }
 
@@ -364,7 +416,7 @@ export function GamesView({
                 }
                 actions={
                     canCreate ? (
-                        <Button onClick={() => setCreating(true)}>
+                        <Button data-tour="games.new" onClick={() => setCreating(true)}>
                             <Plus className="size-4" /> {t("list.newServer")}
                         </Button>
                     ) : null
@@ -373,8 +425,10 @@ export function GamesView({
 
             {error && <p className="text-sm text-danger">{error}</p>}
 
+            {canCreate && <DnsLeftoversNotice />}
+
             {rows.length === 0 ? (
-                <Card>
+                <Card data-tour="games.list">
                     <CardBody className="flex flex-col items-center gap-3 py-12 text-center">
                         <Gamepad2 className="size-8 text-muted-foreground" />
                         <p className="text-sm font-medium">{t("list.noServersYet")}</p>
@@ -390,14 +444,14 @@ export function GamesView({
                 </Card>
             ) : (
                 <>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div data-tour="games.filters" className="flex flex-wrap items-center gap-2">
                         <div className="relative min-w-48 flex-1">
-                            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                            <Search className="pointer-events-none absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                             <Input
                                 value={query}
                                 onChange={(event) => setQuery(event.target.value)}
                                 placeholder={t("list.searchServersAddressesMachinesOr")}
-                                className="pl-8"
+                                className="ps-8"
                                 aria-label={t("list.searchServers")}
                             />
                         </div>
@@ -442,9 +496,12 @@ export function GamesView({
                         )}
                     </div>
 
-                    <div className="overflow-x-auto rounded-lg border border-border">
+                    <div
+                        data-tour="games.list"
+                        className="overflow-x-auto rounded-lg border border-border"
+                    >
                         <table className="w-full min-w-[52rem] text-sm">
-                            <thead className="bg-surface/60 text-left text-xs text-muted-foreground">
+                            <thead className="bg-surface/60 text-start text-xs text-muted-foreground">
                                 <tr>
                                     <th className="px-3 py-2 font-medium">{t("list.server")}</th>
                                     <SortHeader
@@ -476,12 +533,21 @@ export function GamesView({
                                         canRemove={server.canRemove}
                                         pending={pending}
                                         factsFresh={factsFresh}
-                                        onRun={run}
+                                        onSettled={() => void loadFacts()}
                                         onPref={(patch) => setPref(server, patch)}
                                         onDelete={() => {
                                             setDeleteError(null);
                                             setDeleting(server);
                                         }}
+                                        onDuplicate={() =>
+                                            setDuplicating({ id: server.id, name: server.name })
+                                        }
+                                        onRetry={() => run(() => retryDuplicateAction(server.id))}
+                                        duplicateReason={
+                                            server.duplicate && !server.duplicate.allowed
+                                                ? duplicateRefusal(server)
+                                                : null
+                                        }
                                     />
                                 ))}
                                 {visible.length === 0 && (
@@ -520,6 +586,17 @@ export function GamesView({
             )}
 
             {creating && <NewServerDialog onClose={() => setCreating(false)} />}
+            {duplicating && (
+                <DuplicateServerDialog
+                    source={duplicating}
+                    knownNames={servers.map((server) => server.name)}
+                    onClose={() => setDuplicating(null)}
+                    onStarted={() => {
+                        setDuplicating(null);
+                        router.refresh();
+                    }}
+                />
+            )}
             <ConfirmDeleteDialog
                 open={deleting !== null}
                 onOpenChange={(open) => !open && !pending && setDeleting(null)}
@@ -688,9 +765,12 @@ function ServerRow({
     canRemove,
     pending,
     factsFresh,
-    onRun,
+    onSettled,
     onPref,
-    onDelete
+    onDelete,
+    onDuplicate,
+    onRetry,
+    duplicateReason
 }: {
     server: list.ServerView;
     canManage: boolean;
@@ -698,17 +778,76 @@ function ServerRow({
     pending: boolean;
     /** Whether the facts were read on this visit rather than kept from an earlier one. */
     factsFresh: boolean;
-    onRun: (action: () => Promise<{ error?: string }>) => void;
+    /** Told when a power action on this row went through, to re-read the facts. */
+    onSettled: () => void;
     onPref: (patch: { favorite?: boolean; archived?: boolean }) => void;
     onDelete: () => void;
+    onDuplicate: () => void;
+    onRetry: () => void;
+    /** Why this viewer cannot duplicate it, or null when they can. */
+    duplicateReason: string | null;
 }) {
     const t = useGameText("games");
     const { facts, live } = server;
+    const mayDuplicate = server.duplicate?.allowed === true;
+    const canDuplicate = mayDuplicate && !server.copy;
+    const failedCopy = server.copy?.stage === "failed";
     const definition = GAMES.find((game) => game.id === server.game) ?? null;
-    const href = `/apps/installed/${server.id}`;
+    const href = `/game-servers/${server.id}`;
     const files = filesHref(server.applicationId, server.game);
-    const running = facts?.running ?? false;
     const address = facts?.address ?? null;
+    const toast = useToast();
+    // Start and Stop land on the row the moment they are pressed: the button
+    // flips and the badge says Starting or Stopping while the request runs, and
+    // a refusal puts the row back and says why. Nothing else on the page waits
+    // for it - a stop is seconds of writing the world out and waiting for the
+    // container, and holding the table for that read as a frozen page.
+    const [settling, setSettling] = useState(false);
+    const [redeploying, setRedeploying] = useState(false);
+    const [running, setRunning, powering] = useOptimisticValue(
+        facts?.running ?? false,
+        (next: boolean) =>
+            requestPower(server.id, next ? "start" : "stop", t("errors.couldNotChangeTheServer")),
+        {
+            onSaved: (next) => {
+                // Up as far as Polaris is concerned, but the live reading may
+                // still have the container down from before; it says Starting
+                // until that reading moves rather than flashing Not running.
+                setSettling(next);
+                onSettled();
+            },
+            onRefused: (message) => toast.show({ title: server.name, body: message })
+        }
+    );
+    useEffect(() => {
+        if (live?.containerRunning !== false) setSettling(false);
+    }, [live]);
+    useEffect(() => {
+        if (!settling) return;
+        const timer = setTimeout(() => setSettling(false), SETTLE_MS);
+        return () => clearTimeout(timer);
+    }, [settling]);
+    const power = list.rowPower({ redeploying, powering, running, settling });
+    const busy = powering || redeploying;
+    // The reading with what this viewer just did laid over it, for the badge.
+    const shown = list.withPower(
+        {
+            ...server,
+            facts: facts && facts.running !== running ? { ...facts, running } : facts
+        },
+        power
+    );
+
+    function redeploy(): void {
+        setRedeploying(true);
+        void requestPower(server.id, "redeploy", t("errors.couldNotRedeployTheServer")).then(
+            (result) => {
+                setRedeploying(false);
+                if (result.error) toast.show({ title: server.name, body: result.error });
+                else onSettled();
+            }
+        );
+    }
     // Start and stop act on what the server is meant to be doing, which is the
     // first read - so they are offered as soon as it lands rather than waiting on
     // the containers to be asked who is playing. A kept copy is not that read: the
@@ -739,6 +878,14 @@ function ServerRow({
                     // `row-open`. The name is still the link a keyboard reaches.
                     onClick={(event) => openFromRow(event.nativeEvent)}
                     onAuxClick={(event) => openFromRow(event.nativeEvent)}
+                    // Delete on the row's name (or any of its buttons) asks, as the
+                    // menu's own item does; Enter on the name is the link opening.
+                    onKeyDown={(event) => {
+                        if (!canRemove || pending) return;
+                        if (!shortcutPressed(event.nativeEvent, "general.delete")) return;
+                        event.preventDefault();
+                        onDelete();
+                    }}
                 >
                     <td className="px-3 py-2">
                         {/* The game's own mark beside the name, because a table of
@@ -765,7 +912,7 @@ function ServerRow({
                         </div>
                     </td>
                     <td className="px-3 py-2">
-                        <StatusCell server={server} />
+                        <StatusCell server={shown} />
                     </td>
                     <td className="px-3 py-2 text-muted-foreground">
                         <PlayersCell facts={facts} live={live} />
@@ -827,16 +974,34 @@ function ServerRow({
                                             ? t("list.stopNamed", { name: server.name })
                                             : t("list.startNamed", { name: server.name })
                                     }
-                                    disabled={pending || !known || !server.applicationId}
-                                    onClick={() =>
-                                        onRun(() => setGameServerRunningAction(server.id, !running))
-                                    }
+                                    disabled={busy || !known || !server.applicationId}
+                                    onClick={() => setRunning(!running)}
                                 >
-                                    {running ? (
+                                    {busy ? (
+                                        <Loader2 className="size-4 animate-spin" />
+                                    ) : running ? (
                                         <Square className="size-4" />
                                     ) : (
                                         <Play className="size-4" />
                                     )}
+                                </IconButton>
+                            )}
+                            {failedCopy && mayDuplicate && (
+                                <IconButton
+                                    label={t("duplicate.retryNamed", { name: server.name })}
+                                    disabled={pending}
+                                    onClick={onRetry}
+                                >
+                                    <RotateCcw className="size-4" />
+                                </IconButton>
+                            )}
+                            {canDuplicate && (
+                                <IconButton
+                                    label={t("duplicate.duplicateNamed", { name: server.name })}
+                                    disabled={pending}
+                                    onClick={onDuplicate}
+                                >
+                                    <CopyPlus className="size-4" />
                                 </IconButton>
                             )}
                             {canRemove && (
@@ -859,6 +1024,7 @@ function ServerRow({
                 <ContextMenuItem asChild>
                     <Link href={href}>
                         <ExternalLink className="size-4" /> {t("list.open")}
+                        <MenuShortcut keys="Enter" />
                     </Link>
                 </ContextMenuItem>
                 {files &&
@@ -874,13 +1040,13 @@ function ServerRow({
                         // tooltip nobody can reach.
                         <ContextMenuItem disabled>
                             <FolderOpen className="size-4" /> {t("list.files")}
-                            <span className="ml-auto pl-3 text-xs">
+                            <span className="ms-auto ps-3 text-xs">
                                 {t("list.filesNeedDeploy")}
                             </span>
                         </ContextMenuItem>
                     ))}
                 {known && address && (
-                    <ContextMenuItem onSelect={() => void navigator.clipboard?.writeText(address)}>
+                    <ContextMenuItem onSelect={() => void writeClipboardText(address)}>
                         <Copy className="size-4" /> {t("list.copyAddress")}
                     </ContextMenuItem>
                 )}
@@ -909,27 +1075,47 @@ function ServerRow({
                     <>
                         <ContextMenuSeparator />
                         <ContextMenuItem
-                            disabled={pending || !known || !server.applicationId}
-                            onSelect={() =>
-                                onRun(() => setGameServerRunningAction(server.id, !running))
-                            }
+                            disabled={busy || !known || !server.applicationId}
+                            onSelect={() => setRunning(!running)}
                         >
                             {running ? <Square className="size-4" /> : <Play className="size-4" />}
                             {running ? t("list.stop") : t("list.start")}
                         </ContextMenuItem>
                         <ContextMenuItem
-                            disabled={pending || !server.applicationId}
-                            onSelect={() => onRun(() => redeployGameServerAction(server.id))}
+                            disabled={busy || !server.applicationId}
+                            onSelect={redeploy}
                         >
                             <RefreshCw className="size-4" /> {t("list.redeploy")}
                         </ContextMenuItem>
                     </>
+                )}
+                <ContextMenuSeparator />
+                {failedCopy && mayDuplicate ? (
+                    <ContextMenuItem disabled={pending} onSelect={onRetry}>
+                        <RotateCcw className="size-4" /> {t("duplicate.retry")}
+                    </ContextMenuItem>
+                ) : canDuplicate ? (
+                    <ContextMenuItem disabled={pending} onSelect={onDuplicate}>
+                        <CopyPlus className="size-4" /> {t("duplicate.duplicate")}
+                    </ContextMenuItem>
+                ) : (
+                    // Disabled items take no pointer events, so the reason is
+                    // written on the item rather than kept in a tooltip.
+                    <ContextMenuItem disabled>
+                        <CopyPlus className="size-4" /> {t("duplicate.duplicate")}
+                        <span className="ms-auto min-w-0 max-w-48 truncate ps-3 text-xs">
+                            {server.copy && !failedCopy
+                                ? t("duplicate.stillCopying")
+                                : duplicateReason}
+                        </span>
+                    </ContextMenuItem>
                 )}
                 {canRemove && (
                     <>
                         <ContextMenuSeparator />
                         <ContextMenuItem variant="danger" disabled={pending} onSelect={onDelete}>
                             <Trash2 className="size-4" /> {t("list.delete")}
+                            <ShortcutHint id="general.delete" />
                         </ContextMenuItem>
                     </>
                 )}
@@ -1046,6 +1232,11 @@ function AddressCell({
  * a restart loop from a world that has been fine all week.
  */
 function StatusCell({ server }: { server: list.ServerView }) {
+    if (server.copy) return <CopyStatus copy={server.copy} />;
+    return <ServerStatusCell server={server} />;
+}
+
+function ServerStatusCell({ server }: { server: list.ServerView }) {
     const t = useGameText("games");
     const format = useDisplayFormat();
     const badge = list.STATUS_BADGE[list.statusOf(server)];
@@ -1055,7 +1246,10 @@ function StatusCell({ server }: { server: list.ServerView }) {
         <div className="flex flex-col items-start gap-0.5">
             <Badge {...(badge.variant ? { variant: badge.variant } : {})}>{t(badge.label)}</Badge>
             {line && (
-                <span className="text-xs text-muted-foreground" title={format.dateTime(line.at)}>
+                <span
+                    className="whitespace-nowrap text-xs text-muted-foreground"
+                    title={format.dateTime(line.at)}
+                >
                     {t(line.prefix)} {relativeTime(line.at, format)}
                 </span>
             )}

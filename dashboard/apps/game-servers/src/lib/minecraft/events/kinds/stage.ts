@@ -16,7 +16,14 @@
  * - **Nothing is removed that the event did not place.** Every box it fills is
  *   written into the run state before it is filled, and taken out with
  *   `fill <box> air replace <the block it used>`: inside its own box, and only
- *   where that block still is.
+ *   where that block still is. The volume the probe proved empty is written
+ *   down too (`proved`), and once every box is out it is swept with a plain
+ *   `fill <slice> air` and its dropped items killed (`sweepLines`): it was
+ *   nothing but air before the event, so whatever is in it now - a block a
+ *   player put down, a mod's block nobody here knows - came with the event.
+ *   Only that volume, never a block past it, and never with `destroy`; a run
+ *   with no proof written down (an older one, a probe that failed) keeps the
+ *   per-box removal alone.
  * - **Nobody is moved who did not ask.** A player takes part by typing `join`
  *   (or `unirse`) in the chat; their exact position, facing, world and game mode
  *   are written down before they are moved, and they are sent back there at the
@@ -82,7 +89,74 @@ export const ARENA_BLOCKS = [
     "minecraft:purple_concrete",
     "minecraft:pink_concrete",
     "minecraft:water",
-    "minecraft:black_concrete"
+    "minecraft:black_concrete",
+    "minecraft:netherrack",
+    "minecraft:magma_block",
+    "minecraft:lava",
+    "minecraft:fire",
+    "minecraft:barrier",
+    "minecraft:cobblestone",
+    "minecraft:mossy_cobblestone",
+    "minecraft:orange_concrete",
+    "minecraft:gold_block",
+    "minecraft:smooth_quartz",
+    "minecraft:polished_diorite",
+    "minecraft:soul_sand",
+    // The season's pieces (`arena-decor.DECOR_BLOCKS`), written down as the
+    // rest of the stage's blocks are.
+    "minecraft:soul_lantern",
+    "minecraft:lantern",
+    "minecraft:orange_carpet",
+    "minecraft:purple_carpet",
+    "minecraft:black_carpet",
+    "minecraft:red_carpet",
+    "minecraft:green_carpet",
+    "minecraft:cobweb",
+    "minecraft:spruce_leaves[persistent=true]",
+    "minecraft:jack_o_lantern",
+    "minecraft:carved_pumpkin",
+    "minecraft:purple_wool",
+    "minecraft:black_wool",
+    "minecraft:red_wool",
+    "minecraft:green_wool",
+    "minecraft:purple_terracotta",
+    "minecraft:black_terracotta",
+    "minecraft:red_terracotta",
+    "minecraft:green_terracotta",
+    "minecraft:spruce_log",
+    // The biome scenery round a structure (`scenery.SCENERY_BLOCKS`) that the
+    // list does not already hold.
+    "minecraft:jungle_leaves[persistent=true]",
+    "minecraft:moss_block",
+    "minecraft:melon",
+    "minecraft:nether_wart_block",
+    "minecraft:obsidian",
+    "minecraft:basalt",
+    "minecraft:blackstone",
+    "minecraft:crimson_stem",
+    "minecraft:warped_stem",
+    "minecraft:warped_wart_block",
+    "minecraft:shroomlight",
+    "minecraft:end_stone",
+    "minecraft:end_stone_bricks",
+    "minecraft:purpur_block",
+    "minecraft:purpur_pillar",
+    "minecraft:end_rod",
+    "minecraft:chorus_plant",
+    "minecraft:terracotta",
+    "minecraft:orange_terracotta",
+    "minecraft:yellow_terracotta",
+    "minecraft:white_terracotta",
+    "minecraft:brown_terracotta",
+    "minecraft:light_gray_terracotta",
+    "minecraft:red_sandstone",
+    // The season's trim on a spleef's or a TNT run's walls, rims and lights
+    // (`arena-decor.SEASON_TRIM`).
+    "minecraft:orange_stained_glass",
+    "minecraft:purple_stained_glass",
+    "minecraft:black_stained_glass",
+    "minecraft:red_stained_glass",
+    "minecraft:green_stained_glass"
 ] as const;
 
 export type ArenaBlock = (typeof ARENA_BLOCKS)[number];
@@ -105,7 +179,10 @@ const boxSchema = z.object({
     x2: z.number().int(),
     y2: z.number().int(),
     z2: z.number().int(),
-    block: z.enum(ARENA_BLOCKS)
+    block: z.enum(ARENA_BLOCKS),
+    /** Biome scenery round the structure (`scenery.ts`), never part of the game:
+     *  whatever finds a game's own blocks by what they are made of passes it by. */
+    scenery: z.literal(true).optional()
 });
 
 /** A box of blocks, corners included, and what it is (or will be) filled with. */
@@ -113,6 +190,8 @@ export type Box = z.infer<typeof boxSchema>;
 
 /** A box with nothing in it yet: the volume an arena takes up. */
 export type Volume = Omit<Box, "block">;
+
+const volumeSchema = boxSchema.omit({ block: true });
 
 const areaSchema = z.object({
     x1: z.number().int(),
@@ -168,11 +247,24 @@ export const stageSchema = z.object({
     area: areaSchema.nullable().default(null),
     /** Parkour: how the course was laid out when placed (`parkour.DESIGN`). */
     design: z.number().int().default(1),
+    /** Spleef and TNT run: the build it is played on (`world-builds/arenas`),
+     *  drawn as it is placed; null for the arena Polaris generates, and for a
+     *  run from before builds were offered. */
+    layout: z.string().nullable().default(null),
     /** Every box filled so far, in the order it was filled - written down first. */
     boxes: z.array(boxSchema).default([]),
     built: z.boolean().default(false),
     /** Ticks spent waiting for the area to load before it can be probed. */
     waits: z.number().int().default(0),
+    /** The volume the probe proved empty air, written down as it passed: the
+     *  only one ever swept whole at the end (`sweepLines`). Null for a run
+     *  from before it was kept, and for one whose probe never passed. */
+    proved: volumeSchema.nullable().default(null),
+    /** Whether the biome scenery round it (`scenery.ts`) is wanted: its ring is
+     *  held and proved with the structure, and built once that passes. Turned
+     *  off for the run when the ring is not empty air, and false for a run
+     *  from before it was kept. */
+    scenery: z.boolean().default(false),
     /** The players inside, until each one is sent back. */
     saved: z.array(savedSchema).default([]),
     racers: z.array(racerSchema).default([]),
@@ -196,7 +288,9 @@ export const stageLeftoverSchema = z.object({
     boxes: z.array(boxSchema),
     saved: z.array(savedSchema),
     /** The chunks held before the event, which letting its area go must spare. */
-    keepForced: z.array(z.string()).nullable().default(null)
+    keepForced: z.array(z.string()).nullable().default(null),
+    /** The run's proved volume, until it is swept (`StageState.proved`). */
+    proved: volumeSchema.nullable().default(null)
 });
 
 export type Leftover = z.infer<typeof stageLeftoverSchema>;
@@ -208,13 +302,15 @@ export function leftoverOf(
     keepForced: readonly string[] | null = null
 ): Leftover | null {
     if (!arena) return null;
-    if (arena.boxes.length === 0 && arena.saved.length === 0 && !arena.area) return null;
+    if (arena.boxes.length === 0 && arena.saved.length === 0 && !arena.area && !arena.proved)
+        return null;
     return {
         runId,
         area: arena.area,
         boxes: arena.boxes,
         saved: arena.saved,
-        keepForced: keepForced ? [...keepForced] : null
+        keepForced: keepForced ? [...keepForced] : null,
+        proved: arena.proved
     };
 }
 
@@ -224,7 +320,7 @@ export function withLeftover(list: readonly Leftover[], leftover: Leftover | nul
     return leftover ? [...rest, leftover] : rest;
 }
 
-// ------------------------------------------------------------------ server flavour
+// ------------------------------------------------------------------ server flavor
 
 /** How this server's version spells marked items, and how high it may build. */
 export interface Flavour {
@@ -250,20 +346,52 @@ export function volumeOf(box: Volume): number {
     );
 }
 
-/** A box cut into horizontal slabs, each within what one `fill` may change. */
+/** A box cut into horizontal slabs, each within what one `fill` may change,
+ *  and a layer too big by itself into tiles. */
 export function slices<T extends Volume>(box: T, limit = FILL_LIMIT): T[] {
-    const layer = (box.x2 - box.x1 + 1) * (box.z2 - box.z1 + 1);
-    const tall = Math.max(1, Math.floor(limit / layer));
+    const depth = box.z2 - box.z1 + 1;
+    const layer = (box.x2 - box.x1 + 1) * depth;
     const cut: T[] = [];
-    for (let y = box.y1; y <= box.y2; y += tall) {
-        cut.push({ ...box, y1: y, y2: Math.min(box.y2, y + tall - 1) });
+    if (layer <= limit) {
+        const tall = Math.max(1, Math.floor(limit / layer));
+        for (let y = box.y1; y <= box.y2; y += tall) {
+            cut.push({ ...box, y1: y, y2: Math.min(box.y2, y + tall - 1) });
+        }
+        return cut;
     }
+    const deep = Math.min(depth, limit);
+    const wide = Math.max(1, Math.floor(limit / deep));
+    for (let y = box.y1; y <= box.y2; y += 1)
+        for (let x = box.x1; x <= box.x2; x += wide)
+            for (let z = box.z1; z <= box.z2; z += deep)
+                cut.push({
+                    ...box,
+                    x1: x,
+                    x2: Math.min(box.x2, x + wide - 1),
+                    y1: y,
+                    y2: y,
+                    z1: z,
+                    z2: Math.min(box.z2, z + deep - 1)
+                });
     return cut;
 }
 
 /** The boxes that prove a volume empty: each fills only air, and its count says how much was. */
 export function probeBoxes(volume: Volume): Box[] {
     return slices({ ...volume, block: PROBE_BLOCK });
+}
+
+/**
+ * A racer over the finish, marked where they stand: a burst of light and
+ * sparks round them and a firework's crackle for everybody near - particles
+ * and sound only, nothing that burns, breaks or lifts anybody.
+ */
+export function finishBurst(name: string): string[] {
+    return [
+        `execute at ${name} run particle minecraft:totem_of_undying ~ ~1 ~ 0.6 1 0.6 0.4 80 force`,
+        `execute at ${name} run particle minecraft:firework ~ ~2 ~ 1 1 1 0.1 40 force`,
+        `execute at ${name} run playsound minecraft:entity.firework_rocket.twinkle master @a ~ ~ ~ 1 1`
+    ];
 }
 
 /** Built into air only: `keep` never replaces anything that is there. */
@@ -274,6 +402,128 @@ export function buildLine(box: Box): string {
 /** Taken out only where the block is still the one that was put there. */
 export function removeLine(box: Box): string {
     return `${WORLD} fill ${corners(box)} minecraft:air replace ${box.block}`;
+}
+
+/**
+ * A volume proved empty air before the event, emptied again whatever is in it
+ * now: a plain `fill <slice> air` a slice at a time, within `FILL_LIMIT`, and
+ * never past the volume's own corners. Only ever for a volume the probe proved
+ * and the run wrote down - nothing else may be swept this way - and never with
+ * `destroy`, which would drop what it breaks.
+ */
+export function sweepFills(volume: Volume): string[] {
+    return slices({ ...areaOf(volume), ...yRange(volume) }).map(
+        (piece) => `${WORLD} fill ${corners(piece)} minecraft:air`
+    );
+}
+
+/** Every dropped item inside a proved volume killed: what the sweep or the
+ *  event left lying in the sky. Items only - never a player, a pet or a mob -
+ *  and never one somebody threw (it has a `Thrower`): those stay theirs. */
+export function dropsGone(volume: Volume): string {
+    const x = Math.min(volume.x1, volume.x2);
+    const y = Math.min(volume.y1, volume.y2);
+    const z = Math.min(volume.z1, volume.z2);
+    const dx = Math.abs(volume.x2 - volume.x1);
+    const dy = Math.abs(volume.y2 - volume.y1);
+    const dz = Math.abs(volume.z2 - volume.z1);
+    return `execute in minecraft:overworld as @e[type=minecraft:item,x=${x},y=${y},z=${z},dx=${dx},dy=${dy},dz=${dz}] unless data entity @s Thrower run kill @s`;
+}
+
+/** The whole sweep of a proved volume: its blocks, then the items it dropped. */
+export function sweepLines(volume: Volume): string[] {
+    return [...sweepFills(volume), dropsGone(volume)];
+}
+
+const POWDER_COLOURS = [
+    "white",
+    "light_gray",
+    "gray",
+    "black",
+    "brown",
+    "red",
+    "orange",
+    "yellow",
+    "lime",
+    "green",
+    "cyan",
+    "light_blue",
+    "blue",
+    "purple",
+    "magenta",
+    "pink"
+];
+
+/**
+ * Blocks the game lets fall: with nothing under them (a stalactite of pointed
+ * dripstone, with nothing over it) they turn into a falling block, which lands
+ * as a real block wherever it comes down - under the event, outside its box,
+ * on somebody's roof - and nothing that takes the event down knows it is
+ * there. Scaffolding with nothing holding it does the same. So an event never
+ * puts one where nothing holds it, and a teardown takes these before anything
+ * else (`arena.teardown`).
+ */
+export const GRAVITY_BLOCKS: readonly string[] = [
+    "minecraft:sand",
+    "minecraft:red_sand",
+    "minecraft:gravel",
+    "minecraft:suspicious_sand",
+    "minecraft:suspicious_gravel",
+    "minecraft:anvil",
+    "minecraft:chipped_anvil",
+    "minecraft:damaged_anvil",
+    "minecraft:dragon_egg",
+    "minecraft:pointed_dripstone",
+    "minecraft:scaffolding",
+    ...POWDER_COLOURS.map((colour) => `minecraft:${colour}_concrete_powder`)
+];
+
+const FALLS = new Set(GRAVITY_BLOCKS);
+
+/** Whether a block - by id, a state or not - is one that falls. */
+export function falls(block: string): boolean {
+    return FALLS.has(block.replace(/[[{].*$/, ""));
+}
+
+/** How far under a volume a block that fell from it is still looked for. */
+export const FALL_MARGIN = 16;
+
+/**
+ * Every falling block in a volume, and in `FALL_MARGIN` blocks under it,
+ * removed before it lands: one a teardown still let loose. Falling blocks only
+ * - never a player, a mob or an item - and no block is touched.
+ */
+export function fallingGone(volume: Volume): string {
+    const x = Math.min(volume.x1, volume.x2);
+    const z = Math.min(volume.z1, volume.z2);
+    const top = Math.max(volume.y1, volume.y2);
+    const y = Math.min(volume.y1, volume.y2) - FALL_MARGIN;
+    const dx = Math.abs(volume.x2 - volume.x1);
+    const dz = Math.abs(volume.z2 - volume.z1);
+    return `${WORLD} kill @e[type=minecraft:falling_block,x=${x},y=${y},z=${z},dx=${dx},dy=${top - y},dz=${dz}]`;
+}
+
+/**
+ * Whether a proved volume shares a column with anything a live run holds: its
+ * sweep waits for that run to end, since site search never steers clear of a
+ * volume still to be swept and a plain `fill air` would take the live run's
+ * blocks with it.
+ */
+export function sweepHeld(volume: Volume, live: readonly Area[]): boolean {
+    const own = areaOf(volume);
+    return live.some((other) => {
+        const columns = areaOf({ ...other, y1: 0, y2: 0 });
+        return (
+            own.x1 <= columns.x2 &&
+            columns.x1 <= own.x2 &&
+            own.z1 <= columns.z2 &&
+            columns.z1 <= own.z2
+        );
+    });
+}
+
+function yRange(volume: Volume): { y1: number; y2: number } {
+    return { y1: Math.min(volume.y1, volume.y2), y2: Math.max(volume.y1, volume.y2) };
 }
 
 /**
@@ -325,21 +575,34 @@ export function floatDown(volume: Volume, seconds: number): string {
     return `${WORLD} effect give @e[type=!player,${at},dx=${dx},dy=${dy},dz=${dz}] minecraft:slow_falling ${seconds} 0 true`;
 }
 
+/** Longer than anybody burns once out of the fire: 15 seconds after lava. */
+export const BURN_SECONDS = 16;
+
 /**
  * Nothing that happens to them for a few seconds can make them fall to their
- * death: slow falling takes fall damage away, Resistance V the rest. Given
+ * death: Resistance V takes every hit the game lets it, a fall included. Given
  * before anybody is moved off anything an event built, and before any of it
  * comes down.
+ *
+ * Never Slow Falling for a player: the server's floating check counts every
+ * tick in the air with nothing round them - Slow Falling is not exempt - and
+ * kicks after 80 where flight is off, so a player let down slowly from a stage
+ * high in the sky was kicked for flying on the way home.
+ *
+ * Nor can they burn to death at home: a player still on fire from the event's
+ * lava kept burning there, and no command puts a player out, so the fire is
+ * outlasted instead (`BURN_SECONDS`).
  */
 export function fallProof(selector: string, seconds = 10): string[] {
     return [
-        `effect give ${selector} minecraft:slow_falling ${seconds} 0 true`,
-        `effect give ${selector} minecraft:resistance ${seconds} 4 true`
+        `effect give ${selector} minecraft:resistance ${seconds} 4 true`,
+        `effect give ${selector} minecraft:fire_resistance ${BURN_SECONDS} 0 true`
     ];
 }
 
 /** The same for everything in a volume and over it, players included: what is
- *  still up there when it is taken down floats to the ground. */
+ *  still up there when it is taken down comes down unhurt - a creature
+ *  floating, a player falling (`fallProof`). */
 export function fallProofOver(volume: Volume, seconds = 10): string[] {
     const dx = Math.abs(volume.x2 - volume.x1);
     const dz = Math.abs(volume.z2 - volume.z1);
@@ -347,7 +610,7 @@ export function fallProofOver(volume: Volume, seconds = 10): string[] {
     const dy = Math.abs(volume.y2 - volume.y1) + 64;
     const at = `x=${Math.min(volume.x1, volume.x2)},y=${y},z=${Math.min(volume.z1, volume.z2)},dx=${dx},dy=${dy},dz=${dz}`;
     return [
-        `${WORLD} effect give @e[${at}] minecraft:slow_falling ${seconds} 0 true`,
+        `${WORLD} effect give @e[type=!player,${at}] minecraft:slow_falling ${seconds} 0 true`,
         `${WORLD} effect give @e[${at}] minecraft:resistance ${seconds} 4 true`
     ];
 }
@@ -562,7 +825,12 @@ export function clearMarked(name: string, items: Flavour["items"]): string[] {
         : [
               `clear ${name} minecraft:iron_shovel{polaris_event:1b}`,
               `clear ${name} minecraft:snowball{polaris_event:1b}`,
-              `clear ${name} minecraft:oak_boat{polaris_event:1b}`
+              `clear ${name} minecraft:oak_boat{polaris_event:1b}`,
+              `clear ${name} minecraft:cobblestone{polaris_event:1b}`,
+              `clear ${name} minecraft:mossy_cobblestone{polaris_event:1b}`,
+              `clear ${name} minecraft:stone_pickaxe{polaris_event:1b}`,
+              `clear ${name} minecraft:elytra{polaris_event:1b}`,
+              `clear ${name} minecraft:firework_rocket{polaris_event:1b}`
           ];
 }
 

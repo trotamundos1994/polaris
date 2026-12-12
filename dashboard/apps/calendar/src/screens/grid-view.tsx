@@ -23,9 +23,10 @@
 
 import * as time from "./time";
 import { GRID_CSS } from "./grid-css";
+import { keepPopoversInView } from "./popover-fit";
 import listPlugin from "@fullcalendar/list";
 import { KEYBOARD_CELLS } from "./grid-target";
-import { measureMonth, monthDayLimit, type MonthRoom } from "./month-rows";
+import { measureMonth, monthLimits, type MonthEvents, type MonthRoom } from "./month-rows";
 import FullCalendar from "@fullcalendar/react";
 import dayGridPlugin from "@fullcalendar/daygrid";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -75,7 +76,7 @@ export interface GridChange {
     readonly item: GridItem;
     readonly startDeltaMs: number;
     readonly endDeltaMs: number;
-    /** Put it back where it was: the change was refused or cancelled. */
+    /** Put it back where it was: the change was refused or canceled. */
     readonly revert: () => void;
 }
 
@@ -93,12 +94,13 @@ export interface GridViewProps {
     /** The current moment; the line across today follows it. */
     readonly now: Date;
     /** Dim the days and hours already gone. */
-    readonly dimPast: boolean;
+    readonly fadePast: boolean;
     /** Changed to scroll a time grid to now (on "Today"). */
     readonly scrollToNowSignal: number;
     readonly slotMinutes: number;
     readonly dayStart: string;
-    readonly eventLimit: number;
+    /** Events per day in the month: as many as fit, all (0), or at most a number. */
+    readonly eventLimit: MonthEvents;
     readonly businessHours: { daysOfWeek: number[]; startTime: string; endTime: string }[];
     readonly events: EventInput[];
     readonly selectedId: string | null;
@@ -124,6 +126,10 @@ export interface GridViewProps {
     readonly onTaskDrop: (taskId: string, at: GridMoment) => void;
     readonly onOpenDay: (day: string, view: CalendarViewName) => void;
 }
+
+/** Events the all-day row of a day or week keeps above "+N more" when the
+ *  month's setting is "as many as fit". */
+const ALL_DAY_LINES = 4;
 
 function moment(date: Date, allDay: boolean, zone: string): GridMoment {
     const day = time.gridDay(date);
@@ -187,6 +193,8 @@ export default function GridView(props: GridViewProps) {
     const calendar = useRef<FullCalendar>(null);
     const root = useRef<HTMLDivElement>(null);
     const fcView = FC_VIEWS[props.view];
+    // "+N more" on a day in the last row opened past the bottom of the screen.
+    useEffect(() => (root.current ? keepPopoversInView(root.current) : undefined), []);
     const propsRef = useRef(props);
     propsRef.current = props;
     /** What the grid itself has highlighted, so the screen's range is drawn once. */
@@ -308,8 +316,8 @@ export default function GridView(props: GridViewProps) {
                   }
                 : event
         );
-        return props.dimPast && todayShown ? [...drawn, elapsedToday(today, nowWall)] : drawn;
-    }, [props.events, props.selectedId, props.dimPast, todayShown, today, nowWall]);
+        return props.fadePast && todayShown ? [...drawn, elapsedToday(today, nowWall)] : drawn;
+    }, [props.events, props.selectedId, props.fadePast, todayShown, today, nowWall]);
 
     // Every week of the month the same height (see month-rows.ts): read again
     // once the events are drawn, when the limit or the window changes, and when
@@ -330,7 +338,9 @@ export default function GridView(props: GridViewProps) {
                     const next = measureMonth(element);
                     if (!next) return;
                     setRoom((current) =>
-                        current?.fit === next.fit && current.tallest === next.tallest
+                        current?.fit === next.fit &&
+                        current.rows === next.rows &&
+                        current.tallest === next.tallest
                             ? current
                             : next
                     );
@@ -345,7 +355,7 @@ export default function GridView(props: GridViewProps) {
             cancelAnimationFrame(inner);
             observer?.disconnect();
         };
-    }, [month, events, props.eventLimit, props.anchor, props.showWeekends, room?.fit]);
+    }, [month, events, props.eventLimit, props.anchor, props.showWeekends, room?.fit, room?.rows]);
     // Only with no limit: a limit is already capped to what an equal share holds.
     const weekFloor =
         month && room && props.eventLimit === 0
@@ -355,7 +365,7 @@ export default function GridView(props: GridViewProps) {
     return (
         <div
             ref={root}
-            className={`pc-grid h-full min-h-0${props.dimPast ? " pc-dim-past" : ""}`}
+            className={`pc-grid h-full min-h-0${props.fadePast ? " pc-dim-past" : ""}`}
             style={weekFloor}
         >
             <style>{GRID_CSS}</style>
@@ -468,13 +478,19 @@ export default function GridView(props: GridViewProps) {
                         <span className="pc-now-time">{hourFormat.format(arg.date)}</span>
                     ) : null
                 }
-                dayMaxEvents={
-                    month
-                        ? monthDayLimit(props.eventLimit, room?.fit ?? null)
-                        : props.eventLimit === 0
-                          ? false
-                          : props.eventLimit
-                }
+                {...(month
+                    ? monthLimits(props.eventLimit, room)
+                    : {
+                          // The all-day row of a time grid: a number from
+                          // settings, or the four lines it has always kept.
+                          dayMaxEvents:
+                              props.eventLimit === 0
+                                  ? false
+                                  : props.eventLimit === "fit"
+                                    ? ALL_DAY_LINES
+                                    : props.eventLimit,
+                          dayMaxEventRows: false
+                      })}
                 businessHours={props.businessHours.length > 0 ? props.businessHours : false}
                 nowIndicator
                 editable
@@ -503,18 +519,41 @@ export default function GridView(props: GridViewProps) {
                 eventContent={(arg) => {
                     const item = (arg.event.extendedProps as { item?: GridItem }).item;
                     if (item?.kind !== "task") return true;
+                    // On a chip the mark is drawn in the chip's ink with the tick
+                    // in its fill; where there is no chip - a timed task in the
+                    // month or the year is a line on the page, and so is every
+                    // row of the schedule - in the calendar's own color.
+                    const type = arg.view.type;
+                    const chip =
+                        type.startsWith("timeGrid") ||
+                        (arg.event.allDay && !type.startsWith("list"));
                     return (
                         <span className="pc-task-chip flex min-w-0 items-center gap-1 overflow-hidden px-0.5">
                             <TaskMark
                                 task={item.task}
-                                color={arg.event.textColor || "currentColor"}
+                                color={
+                                    chip
+                                        ? arg.event.textColor || "currentColor"
+                                        : arg.event.borderColor ||
+                                          arg.event.backgroundColor ||
+                                          "currentColor"
+                                }
+                                markColor={
+                                    chip ? arg.event.backgroundColor || undefined : undefined
+                                }
                                 size={12}
                                 onToggle={(task) => propsRef.current.onTaskToggle(task)}
                             />
                             {arg.timeText ? (
-                                <span className="shrink-0 tabular-nums">{arg.timeText}</span>
+                                <span className="fc-event-time shrink-0 tabular-nums">
+                                    {arg.timeText}
+                                </span>
                             ) : null}
-                            <span className="min-w-0 truncate">{arg.event.title}</span>
+                            {/* The grid's own title class, so a done task is struck
+                                through and a past one grayed like any event. */}
+                            <span className="fc-event-title min-w-0 truncate">
+                                {arg.event.title}
+                            </span>
                         </span>
                     );
                 }}

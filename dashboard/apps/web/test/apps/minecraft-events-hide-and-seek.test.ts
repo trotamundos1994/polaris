@@ -11,6 +11,7 @@ import * as commands from "@polaris-app/game-servers/src/lib/minecraft/events/co
 import * as messages from "@polaris-app/game-servers/src/lib/minecraft/events/messages";
 import * as hs from "@polaris-app/game-servers/src/lib/minecraft/events/kinds/hide-and-seek";
 import * as doors from "@polaris-app/game-servers/src/lib/minecraft/events/kinds/secret-doors";
+import * as panels from "@polaris-app/game-servers/src/lib/minecraft/events/kinds/secret-panels";
 import * as pack from "@polaris-app/game-servers/src/lib/minecraft/events/kinds/snowball-pack";
 import * as said from "@polaris-app/game-servers/src/lib/minecraft/events/kinds/hide-and-seek-messages";
 import {
@@ -548,6 +549,164 @@ describe("hide and seek's rules", () => {
         expect(hs.seekersFor("run-1", ["Ana", "Ben"], 3)).toHaveLength(1);
     });
 
+    it("draws everybody about as often, and never last game's seeker while there are others", () => {
+        const counts = new Map<string, number>();
+        for (let run = 0; run < 4_000; run += 1) {
+            const [one] = hs.seekersFor(`r${run.toString(36)}-x${run * 7919}`, names, 1);
+            counts.set(one!, (counts.get(one!) ?? 0) + 1);
+        }
+        for (const name of names) expect(counts.get(name)).toBeGreaterThan(850);
+        for (let run = 0; run < 200; run += 1) {
+            const seed = `again-${run}`;
+            const [last] = hs.seekersFor(seed, names, 1);
+            expect(hs.seekersFor(seed, names, 1, [last!.toUpperCase()])).not.toContain(last);
+            // Two wanted, three of four sought last time: one new, one again.
+            const pair = hs.seekersFor(seed, names, 2, ["Ana", "Ben", "Cy"]);
+            expect(pair).toContain("Dee");
+            expect(pair).toHaveLength(2);
+        }
+        // Only two playing: the one who sought before has to hide this time.
+        expect(hs.seekersFor("two", ["Ana", "Ben"], 1, ["Ana"])).toEqual(["Ben"]);
+        expect(hs.seekersFor("two", ["Ana", "Ben"], 1, ["Ben"])).toEqual(["Ana"]);
+    });
+
+    it("rotates the seeker through the whole group before anybody seeks again", () => {
+        const group = ["Ana", "Ben", "Cy", "Dee", "Eve"];
+        for (let start = 0; start < 50; start += 1) {
+            let before: string[] = [];
+            const order: string[] = [];
+            for (let game = 0; game < group.length * 3; game += 1) {
+                const [one] = hs.seekersFor(`rot-${start}-${game}`, group, 1, before);
+                order.push(one!);
+                before = hs.rememberSeekers([one!], before);
+            }
+            // Every block of five games is the whole group, once each.
+            for (let block = 0; block < 3; block += 1)
+                expect(new Set(order.slice(block * 5, block * 5 + 5)).size).toBe(5);
+        }
+        // A newcomer is drawn before anybody who already sought.
+        expect(hs.seekersFor("new", ["Ana", "Ben", "Zed"], 1, ["Ben", "Ana"])).toEqual(["Zed"]);
+        // Remembered once each, the latest first, never more than the cap.
+        expect(hs.rememberSeekers(["ana"], ["Ben", "Ana", "Cy"])).toEqual(["ana", "Ben", "Cy"]);
+        const many = Array.from({ length: 40 }, (_, i) => `P${i}`);
+        expect(hs.rememberSeekers(many.slice(0, 3), many)).toHaveLength(hs.REMEMBERED);
+    });
+
+    it("gives each hider's call a few blocks off them, never on the spot", () => {
+        const at = { x: 100.7, y: 64, z: -20.3 };
+        const seen = new Set<string>();
+        for (let run = 0; run < 400; run += 1)
+            for (const name of ["Ana", "Ben"])
+                for (let round = 1; round <= 5; round += 1) {
+                    const point = hs.revealPoint(`call-${run}`, name, round, at);
+                    const away = Math.hypot(point.x - Math.floor(at.x), point.z - Math.floor(at.z));
+                    expect(away).toBeGreaterThanOrEqual(hs.REVEAL_NEAR);
+                    expect(away).toBeLessThanOrEqual(hs.REVEAL_FAR);
+                    expect(point.y).toBe(64);
+                    seen.add(`${point.x - 100},${point.z + 21}`);
+                }
+        // Spread all round them, not one fixed offset.
+        expect(seen.size).toBeGreaterThan(20);
+        // The same call for the same run, hider and round; another for the next.
+        expect(hs.revealPoint("r", "Ana", 1, at)).toEqual(hs.revealPoint("r", "ana", 1, at));
+        const lines = hs.revealLines({ x: 3, y: 64, z: -7 }, "pe_in");
+        expect(lines[0]).toContain(`playsound ${hs.REVEAL_SOUND} master @a[tag=pe_in] 3.5 65 -6.5`);
+        expect(lines[1]).toContain("particle minecraft:note 3.5 65 -6.5");
+    });
+
+    it("calls first a whole interval after the release, then every interval, and never near the end", () => {
+        const release = 1_000_000;
+        const end = release + 300_000;
+        expect(hs.nextReveal(60, release, null, end)).toBe(release + 60_000);
+        expect(hs.nextReveal(60, release, release + 61_000, end)).toBe(release + 121_000);
+        // Not in the last seconds of the game.
+        expect(hs.nextReveal(60, release, end - 70_000, end)).toBeNull();
+        expect(hs.nextReveal(60, release, end - 60_000 - hs.REVEAL_QUIET * 1000, end)).toBe(
+            end - hs.REVEAL_QUIET * 1000
+        );
+        // Switched off.
+        expect(hs.nextReveal(0, release, null, end)).toBeNull();
+    });
+
+    it("takes what the house lets fall the tick it lands, before a hider or a seeker can pick it up", () => {
+        const tick = panels.FUNCTIONS.tick!;
+        for (const side of hs.SIDE_TAGS) {
+            const line = tick.find(
+                (one) => one.includes(`tag=${side}]`) && one.endsWith("run kill @s")
+            )!;
+            expect(line).toBeDefined();
+            expect(line).toContain(`@e[type=minecraft:item,distance=..${panels.DROP_NEAR},tag=,`);
+            // Never the kit, in either spelling, nor what somebody threw.
+            expect(line).toContain("nbt=!{Item:{tag:{polaris_event:1b}}}");
+            expect(line).toContain(
+                'nbt=!{Item:{components:{"minecraft:custom_data":{polaris_event:1b}}}}'
+            );
+            expect(line).toContain("unless data entity @s Thrower");
+        }
+        expect([...panels.SIDE_TAGS].sort()).toEqual([...hs.SIDE_TAGS].sort());
+    });
+
+    it("hands a freeze potion that holds water, never an uncraftable one", () => {
+        expect(arena.giveMarked("Ana", hs.FREEZE_ITEM, 1, "components", hs.FREEZE_EXTRAS)).toBe(
+            'give Ana minecraft:splash_potion[minecraft:custom_data={polaris_event:1b},minecraft:potion_contents={potion:"minecraft:water"}] 1'
+        );
+        expect(arena.giveMarked("Ana", hs.FREEZE_ITEM, 1, "tag", hs.FREEZE_EXTRAS)).toBe(
+            'give Ana minecraft:splash_potion{polaris_event:1b,Potion:"minecraft:water"} 1'
+        );
+    });
+
+    it("hands the freeze potions once, inside the seeking and never near its end, to hiders drawn from the run", () => {
+        const release = 1_000_000;
+        const end = release + 300_000;
+        for (let run = 0; run < 500; run += 1) {
+            const at = hs.freezeAt(`frz-${run}`, release, end)!;
+            expect(at).toBeGreaterThanOrEqual(release + 300_000 * hs.FREEZE_EARLIEST - 1);
+            expect(at).toBeLessThanOrEqual(release + 300_000 * hs.FREEZE_LATEST + 1);
+        }
+        // No time left for a potion to be thrown: none at all.
+        expect(hs.freezeAt("frz", release, release + 40_000)).toBeNull();
+        const hiders = ["Ana", "Cy", "Dee", "Eve"];
+        expect(hs.freezeHolders("r", hiders, 1)).toHaveLength(1);
+        expect(hs.freezeHolders("r", hiders, 9)).toHaveLength(4);
+        expect(hs.freezeHolders("r", hiders, 0)).toEqual([]);
+        // The same draw whatever order the names come in.
+        expect(hs.freezeHolders("r", [...hiders].reverse(), 2)).toEqual(
+            hs.freezeHolders("r", hiders, 2)
+        );
+        const spread = new Set(
+            Array.from({ length: 200 }, (_, n) => hs.freezeHolders(`s${n}`, hiders, 1)[0])
+        );
+        expect(spread.size).toBe(4);
+        expect(hs.freezeArmLines(5)).toContain("scoreboard players set #len polaris_frz 100");
+    });
+
+    it("freezes only seekers a thrown potion comes near, and counts it down", () => {
+        const tick = panels.FUNCTIONS.tick!;
+        const reach = tick.filter((line) => line.includes('{id:"minecraft:splash_potion"}}'));
+        // `Item` from 1.14, `Potion` in 1.13.
+        expect(reach).toHaveLength(2);
+        expect(reach[0]).toContain('nbt={Item:{id:"minecraft:splash_potion"}}');
+        expect(reach[1]).toContain('nbt={Potion:{id:"minecraft:splash_potion"}}');
+        for (const line of reach) {
+            // Only somebody tagged a seeker, near the thrown potion - never a hider.
+            expect(line).toMatch(
+                /^execute as @a\[tag=pe_arena,tag=pe_seeker\] at @s if entity @e\[/
+            );
+            expect(line).toContain(`distance=..${panels.FREEZE_REACH},`);
+            expect(line).not.toContain("pe_hider");
+            // Never by the thrown potion's type: its name changed in 1.21.5.
+            expect(line).not.toMatch(/type=minecraft:(potion|splash_potion)/);
+        }
+        expect(panels.FUNCTIONS.frozen).toEqual([
+            "scoreboard players remove @s polaris_frz 1",
+            "effect give @s minecraft:slowness 1 10 true",
+            "effect give @s minecraft:weakness 1 100 true",
+            "particle minecraft:item_snowball ~ ~1 ~ 0.3 0.5 0.3 0 2 normal"
+        ]);
+        expect(panels.TEARDOWN).toContain("scoreboard objectives remove polaris_frz");
+        expect(hs.TEARDOWN).toContain("effect clear @a[tag=pe_seeker] minecraft:weakness");
+    });
+
     it("finds a hider only beside a seeker who struck", () => {
         const at = { x: 0, y: 100, z: 0 };
         expect(hs.foundBy(at, [{ name: "Ben", x: 2, y: 100, z: 0 }])).toBe("Ben");
@@ -560,7 +719,7 @@ describe("hide and seek's rules", () => {
         ).toBe("Cy");
     });
 
-    it("scores a point a second hidden and a fixed number a find", () => {
+    it("ranks by time hidden alone, the last found first, finds only breaking a tie", () => {
         const state = hs.stateSchema.parse({
             seekers: ["Ben"],
             finds: [
@@ -569,12 +728,16 @@ describe("hide and seek's rules", () => {
             ],
             hidden: { Ana: 61_500, Cy: 120_000, Dee: 300_000 }
         });
+        // A point for taking part, and one a second hidden.
         expect(Object.fromEntries(hs.scoresOf(state, names))).toEqual({
-            Ana: 61 + hs.FIND_POINTS,
-            Ben: hs.FIND_POINTS,
-            Cy: 120,
-            Dee: 300
+            Ana: 62,
+            Ben: 1,
+            Cy: 121,
+            Dee: 301
         });
+        // Ana found Cy after she was found herself, and still stands under the
+        // two who stayed hidden longer: Dee, never found, wins, then Cy.
+        expect(hs.tiebreakOf(state, names)).toEqual({ Ana: -1, Ben: -1, Cy: -0, Dee: -0 });
         expect(hs.seeks(state, "cy")).toBe(true);
         expect(hs.seeks(state, "Dee")).toBe(false);
         expect(hs.stateOf({ design: 1 })).toBeNull();
@@ -583,24 +746,75 @@ describe("hide and seek's rules", () => {
     it("hides each side's names from the other, and keeps the seekers blind and still while they wait", () => {
         const lines = hs.setupLines(["Seekers", "Hiders"]);
         expect(lines).toContain("team modify pe_hs_seek nametagVisibility hideForOtherTeams");
+        // A hider's name shown to nobody, and nobody in anybody's way.
+        expect(lines).toContain("team modify pe_hs_hide nametagVisibility never");
+        expect(lines).toContain("team modify pe_hs_seek collisionRule never");
+        expect(lines).toContain("team modify pe_hs_hide collisionRule never");
         expect(lines).toContain("team modify pe_hs_hide friendlyFire false");
-        expect(hs.waitingLines("Ben")).toContain("effect give Ben minecraft:blindness 3 0 true");
+        // Blind for all of the wait and a margin, never a few seconds at a time.
+        expect(hs.waitingLines("Ben", 60)).toContain(
+            `effect give Ben minecraft:blindness ${60 + hs.WAIT_MARGIN} 0 true`
+        );
+        expect(hs.waitingLines("Ben", 0.2)).toContain(
+            `effect give Ben minecraft:blindness ${1 + hs.WAIT_MARGIN} 0 true`
+        );
+        expect(
+            hs.TEARDOWN.indexOf("effect clear @a[team=pe_hs_seek] minecraft:blindness")
+        ).toBeLessThan(hs.TEARDOWN.indexOf("team remove pe_hs_seek"));
+        expect(hs.TEARDOWN).toContain("effect clear @a[tag=pe_seeker] minecraft:blindness");
         expect(hs.hiderLine("Ana")).toBe("effect give Ana minecraft:weakness 3 100 true");
         expect(hs.joinSide("Ana", true)).toContain(
             "execute if entity @a[name=Ana,team=pe_hs_hide] run team join pe_hs_seek Ana"
         );
+        // Tagged whatever their team, so the Polaris mod knows the sides even
+        // for somebody on one of the server's own teams.
+        expect(hs.joinSide("Ana", false)).toContain("tag Ana add pe_hider");
+        expect(hs.joinSide("Ana", true)).toEqual(
+            expect.arrayContaining(["tag Ana remove pe_hider", "tag Ana add pe_seeker"])
+        );
+        expect(hs.TEARDOWN).toEqual(
+            expect.arrayContaining([
+                "tag @a[tag=pe_seeker] remove pe_seeker",
+                "tag @a[tag=pe_hider] remove pe_hider"
+            ])
+        );
+        expect(hs.sideTagsOff("Ana")).toEqual([
+            "tag Ana remove pe_seeker",
+            "tag Ana remove pe_hider"
+        ]);
     });
 });
 
 describe("what hide and seek says", () => {
     const LONG = "Maximilian_1234";
     for (const language of ["en", "es"] as const) {
+        it(`labels the score as time hidden and counts down in mm:ss in ${language}`, () => {
+            // The score reads as a duration in words, never as a clock, so it
+            // is not mistaken for the countdown on the boss bar.
+            expect(said.hiddenBar(83, 4, language)).not.toMatch(/\d:\d\d/);
+            expect(said.hiddenBar(83, 4, language)).toMatch(
+                language === "es" ? /1 min 23 s/ : /1m 23s/
+            );
+            expect(said.hideBar(45, 2, 5, language)).toContain("0:45");
+            expect(said.hideBar(45, 2, 5, language)).toContain("2/5");
+            expect(said.waitBar(45, language)).toContain("0:45");
+            expect(said.hidingBar("0:45", language)).not.toBe(said.bar(3, "0:45", language));
+        });
         it(`fits one command in ${language}`, () => {
             const lines = [
                 said.found(LONG, LONG, 11, language),
+                said.readyOffer(language).lead + said.readyOffer(language).ready.label,
+                said.readyMarked(language).lead + said.readyMarked(language).undo.label,
+                said.readyUndone(language),
+                said.allReady(language),
+                said.revealTold(language),
+                said.freezeTold(15, language),
+                said.freezeAnnounced(3, language),
                 said.hiddenBar(3599, 11, language),
                 said.seekBar(11, language),
-                said.waitBar(60, language),
+                said.waitBar(3599, language),
+                said.hideBar(3599, 11, 11, language),
+                said.hidingBar("59:59", language),
                 said.bar(11, "59:59", language),
                 said.summary(11, 11, language),
                 said.hideSubtitle(60, language),

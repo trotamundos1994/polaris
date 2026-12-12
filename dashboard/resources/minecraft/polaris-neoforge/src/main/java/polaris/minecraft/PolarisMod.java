@@ -19,10 +19,12 @@ import org.slf4j.Logger;
  * a player joins with an unmodified client. The login stays idle unless the
  * server's environment switches it on, which is what makes a jar left in the mods
  * folder after the switch was turned off harmless. The anti-xray runs unless the
- * environment switches it off (POLARIS_ANTIXRAY=off). Chat moderation runs
- * wherever Polaris wrote its address, id and token, for either of them. The
- * event commands ({@link EventCommands}) are always there: idle until the
- * dashboard runs one.
+ * environment switches it off (POLARIS_ANTIXRAY=off). Chat moderation and the
+ * server's own sounds ({@link SoundPack}) run wherever Polaris wrote its
+ * address, id and token, for either of them. The
+ * event commands ({@link EventCommands}) and the guard on an event's space
+ * ({@link EventGuard}) are always there: idle until the dashboard runs one.
+ * So are the seasonal decorations ({@link SeasonalDecor}).
  */
 @Mod(value = PolarisMod.ID, dist = Dist.DEDICATED_SERVER)
 public final class PolarisMod {
@@ -43,6 +45,17 @@ public final class PolarisMod {
                 .build());
         ATTACHMENTS.register(modBus);
         NeoForge.EVENT_BUS.register(new EventCommands(version));
+        // An impostor game's dead talk only to each other; idle outside one.
+        NeoForge.EVENT_BUS.register(new EventGhosts());
+        // Nobody outside an event changes its space; idle until one is guarded.
+        NeoForge.EVENT_BUS.register(new EventGuard());
+        // The season Polaris says it is, on players' screens only; idle until told.
+        NeoForge.EVENT_BUS.register(new SeasonalDecor());
+        NeoForge.EVENT_BUS.register(new SeasonalMobs());
+        NeoForge.EVENT_BUS.register(new SeasonalHalloween());
+        // Christmas and New Year's Eve on top of the winter; idle until told.
+        NeoForge.EVENT_BUS.register(new SeasonalWinter());
+        NeoForge.EVENT_BUS.register(new SeasonalWinterGifts());
         if (AntiXray.wanted(System.getenv())) {
             AntiXrayLink.start(PolarisConfig.linkFromEnvironment(System.getenv()));
             NeoForge.EVENT_BUS.register(new AntiXray());
@@ -51,6 +64,13 @@ public final class PolarisMod {
         // anti-cheat - the chat follows the rules on the server's Moderation tab.
         ChatModeration chat = ChatModeration.start(version);
         if (chat != null) NeoForge.EVENT_BUS.register(chat);
+        // The server's own sounds, handed to its players live, wherever Polaris
+        // has said where it is (POLARIS_SOUNDS=off switches them off).
+        SoundPack sounds = SoundPack.start(version);
+        if (sounds != null) {
+            NeoForge.EVENT_BUS.register(sounds);
+            modBus.addListener(sounds::onConfigure);
+        }
         switch (config.state()) {
             case OFF -> {
                 LOG.info("Polaris login is installed but switched off for this server.");

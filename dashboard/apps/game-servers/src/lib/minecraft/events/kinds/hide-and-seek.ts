@@ -62,8 +62,10 @@ import * as hits from "./hits";
 import type { Box } from "../state";
 import type { Spot } from "./arena";
 import * as doors from "./secret-doors";
+import * as panels from "./secret-panels";
 import type { Fill } from "./arena-game";
 import { seeded, shuffled } from "../trivia-bank";
+import { DECORATIONS } from "../../seasonal";
 
 /** The layout's version, written into the run when it is built. Design 2 was
  *  the first house; 3 added the climbs and the secret rooms, drawn before
@@ -102,8 +104,6 @@ export const MOST = 12;
 /** How far from its center the ground under it is judged. */
 export const REACH = Math.ceil(SIZE / 2);
 
-/** What a find is worth to its seeker: half a minute hidden. */
-export const FIND_POINTS = 30;
 /** How close a seeker who struck must be to a hider who was hurt. */
 export const FIND_REACH = 5;
 
@@ -1668,11 +1668,39 @@ export function seekerSpot(box: Box, mirror: Mirror, index: number, design = DES
 // ------------------------------------------------------------------ the game
 
 /** Who seeks first: drawn from the run's id among the players, in the order of
- *  their names; never everybody. */
-export function seekersFor(seed: string, names: readonly string[], wanted: number): string[] {
+ *  their names; never everybody. `before` is who sought first in earlier games,
+ *  the latest first: anybody not in it is drawn before anybody in it, and of
+ *  those in it whoever sought longest ago goes first, so the seeker rotates
+ *  through the group instead of the same player seeking game after game. */
+export function seekersFor(
+    seed: string,
+    names: readonly string[],
+    wanted: number,
+    before: readonly string[] = []
+): string[] {
     const count = Math.max(1, Math.min(wanted, names.length - 1));
     const sorted = [...names].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
-    return shuffled(sorted, seeded(`${seed}-seekers`)).slice(0, count);
+    const drawn = shuffled(sorted, seeded(`${seed}-seekers`));
+    const recent = before.map((one) => one.toLowerCase());
+    const when = (one: string) => recent.indexOf(one.toLowerCase());
+    const fresh = drawn.filter((one) => when(one) < 0);
+    // Longest ago (furthest down the list) first; a stable sort keeps the draw.
+    const repeat = drawn.filter((one) => when(one) >= 0).sort((a, b) => when(b) - when(a));
+    return [...fresh, ...repeat].slice(0, count);
+}
+
+/** The seekers remembered for the next draw (`seekersFor`): this game's
+ *  first, then the earlier ones not among them, at most `REMEMBERED`. */
+export const REMEMBERED = 16;
+export function rememberSeekers(latest: readonly string[], earlier: readonly string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const one of [...latest, ...earlier]) {
+        if (seen.has(one.toLowerCase())) continue;
+        seen.add(one.toLowerCase());
+        out.push(one);
+    }
+    return out.slice(0, REMEMBERED);
 }
 
 /**
@@ -1712,10 +1740,39 @@ export const stateSchema = z.object({
     finds: z.array(findSchema).default([]),
     /** Whether the cage has come down. */
     released: z.boolean().default(false),
+    /** The hiders who pressed [Ready] while the seekers wait, and whether
+     *  the button was offered. */
+    ready: z.array(z.string()).default([]),
+    readyOffered: z.boolean().default(false),
+    /** When every hider was ready, and the seekers let out then: set once,
+     *  never taken back. */
+    allReadyAt: z.number().nullable().default(null),
     /** Milliseconds each hider has been hidden and on the server, by name. */
     hidden: z.record(z.number()).default({}),
     /** When the hidden time was last added to. */
-    countedAt: z.number().nullable().default(null)
+    countedAt: z.number().nullable().default(null),
+    /** What the server could show when the house was built (design 4): its
+     *  rooms along a side, and scaffolding, powder snow and display blocks. */
+    rooms: z.number().int().min(3).max(5).nullable().default(null),
+    era: z
+        .object({ scaffold: z.boolean(), snow: z.boolean(), display: z.boolean() })
+        .nullable()
+        .default(null),
+    /** The season the house was built in, decided once then: its rooms are
+     *  drawn only in it. Null out of season and for a house built before. */
+    season: z.enum(DECORATIONS).nullable().catch(null).default(null),
+    /** When the hiders last gave a call (`revealPoint`), and how many. */
+    revealedAt: z.number().nullable().default(null),
+    reveals: z.number().int().default(0),
+    /** When the hiders' next power-up is due, and the last each was given. */
+    powerAt: z.number().nullable().default(null),
+    powers: z
+        .record(z.object({ kind: z.enum(["invisible", "fast"]), until: z.number() }))
+        .default({}),
+    /** When the freeze potions are handed out (`freezeAt`), and to whom: set
+     *  once, so nobody is given a second. */
+    freezeAt: z.number().nullable().default(null),
+    freezeGiven: z.array(z.string()).default([])
 });
 export type SeekState = z.infer<typeof stateSchema>;
 
@@ -1734,21 +1791,39 @@ export function seeks(state: SeekState, name: string): boolean {
     );
 }
 
-/** The scores: a point a second hidden, `FIND_POINTS` a find. */
+/**
+ * The scores: a point for taking part, and a point a second hidden once the
+ * seekers are let out. The winner is whoever stayed hidden longest - the last
+ * found, or still hidden at the end - and everybody else follows by the time
+ * they stayed hidden; finds only break a tie (`tiebreakOf`). Before, a find was
+ * worth half a minute, and a hider found early who then found others stood
+ * over the last one found: what the players read as the wrong winner.
+ */
 export function scoresOf(state: SeekState | null, names: readonly string[]): Map<string, number> {
-    return new Map(
-        names.map((name) => {
-            const hidden = Math.floor((state?.hidden[name] ?? 0) / 1000);
-            const finds =
-                state?.finds.filter((one) => one.by.toLowerCase() === name.toLowerCase()).length ??
-                0;
-            return [name, hidden + finds * FIND_POINTS];
-        })
+    return new Map(names.map((name) => [name, 1 + Math.floor((state?.hidden[name] ?? 0) / 1000)]));
+}
+
+/** What breaks a tie on time hidden, the lower the better: more finds. */
+export function tiebreakOf(
+    state: SeekState | null,
+    names: readonly string[]
+): Record<string, number> {
+    return Object.fromEntries(
+        names.map((name) => [
+            name,
+            -(state?.finds.filter((one) => one.by.toLowerCase() === name.toLowerCase()).length ?? 0)
+        ])
     );
 }
 
-/** The two sides, each blind to the other's names, nobody hurting their own. */
+/** The two sides, each blind to the other's names, nobody hurting their own,
+ *  nobody blocking anybody's way (`collisionRule never`). A hider's name is
+ *  shown to nobody, through a wall least of all. */
 export const TEAMS = ["pe_hs_seek", "pe_hs_hide"] as const;
+/** Each side's tag as well as its team: the Polaris mod withholds a hider from
+ *  a seeker who cannot see them (`EventSeek.java`) by either, and a player on
+ *  one of the server's own teams never joins ours. */
+export const SIDE_TAGS = ["pe_seeker", "pe_hider"] as const;
 export const DEALT = "pe_hsd";
 export const TAKEN = "pe_hst";
 export const READ_DEALT = `execute as @a run scoreboard players get @s ${DEALT}`;
@@ -1762,7 +1837,8 @@ export function setupLines(names: readonly [string, string]): string[] {
             `team add ${team} ${JSON.stringify({ text: names[index] })}`,
             `team modify ${team} color ${index === 0 ? "red" : "green"}`,
             `team modify ${team} friendlyFire false`,
-            `team modify ${team} nametagVisibility hideForOtherTeams`
+            `team modify ${team} nametagVisibility ${index === 0 ? "hideForOtherTeams" : "never"}`,
+            `team modify ${team} collisionRule never`
         );
     });
     for (const [objective, criterion] of [
@@ -1776,37 +1852,62 @@ export function setupLines(names: readonly [string, string]): string[] {
     return lines;
 }
 
-/**
- * The codes Xaero's Minimap reads in chat: the first turns its radar of
- * players and mobs off for this server (fair play), the second puts back
- * whatever the server allows. Formatting codes alone, so they show as nothing.
- */
-export const RADAR_OFF = "\u00a7f\u00a7a\u00a7i\u00a7r\u00a7x\u00a7a\u00a7e\u00a7r\u00a7o";
-export const RADAR_RESET = "\u00a7r\u00a7e\u00a7s\u00a7e\u00a7t\u00a7x\u00a7a\u00a7e\u00a7r\u00a7o";
+/** Xaero's Minimap fair-play codes (`radar.ts`). */
+export { RADAR_OFF, RADAR_RESET } from "./radar";
 
 export const TEARDOWN = [
+    // A seeker still waiting when it is called off is not left blind for the
+    // rest of the wait (`waitingLines`); by team or by tag, before either goes.
+    // A seeker frozen by a potion when it ends walks and strikes again.
+    ...[`@a[team=${TEAMS[0]}]`, `@a[tag=${SIDE_TAGS[0]}]`].flatMap((who) => [
+        `effect clear ${who} minecraft:blindness`,
+        `effect clear ${who} minecraft:slowness`,
+        `effect clear ${who} minecraft:weakness`
+    ]),
     ...TEAMS.map((team) => `team remove ${team}`),
+    ...SIDE_TAGS.map((tag) => `tag @a[tag=${tag}] remove ${tag}`),
     ...[DEALT, TAKEN].map((objective) => `scoreboard objectives remove ${objective}`),
     ...hits.TAGS_OFF,
-    ...doors.TEARDOWN
+    ...doors.TEARDOWN,
+    ...panels.TEARDOWN
 ];
 
 /** Onto a side's team, only if they are on none of the server's own - or, found,
- *  from the hiders' onto the seekers'. */
+ *  from the hiders' onto the seekers' - and its tag, whatever their team. */
 export function joinSide(name: string, seeker: boolean): string[] {
     return seeker
         ? [
               `execute if entity @a[name=${name},team=] run team join ${TEAMS[0]} ${name}`,
-              `execute if entity @a[name=${name},team=${TEAMS[1]}] run team join ${TEAMS[0]} ${name}`
+              `execute if entity @a[name=${name},team=${TEAMS[1]}] run team join ${TEAMS[0]} ${name}`,
+              `tag ${name} remove ${SIDE_TAGS[1]}`,
+              `tag ${name} add ${SIDE_TAGS[0]}`
           ]
-        : [`execute if entity @a[name=${name},team=] run team join ${TEAMS[1]} ${name}`];
+        : [
+              `execute if entity @a[name=${name},team=] run team join ${TEAMS[1]} ${name}`,
+              `tag ${name} add ${SIDE_TAGS[1]}`
+          ];
+}
+
+/** A side's tags off one player who was not on when it ended. */
+export function sideTagsOff(name: string): string[] {
+    return SIDE_TAGS.map((tag) => `tag ${name} remove ${tag}`);
 }
 
 /** A seeker before the cage comes down: blind, and unable to walk. */
-export function waitingLines(name: string): string[] {
+/**
+ * A seeker waiting in the cage: blind and unable to walk until they are let
+ * out, `seconds` from now. Given for all of the wait and `WAIT_MARGIN` more,
+ * never a few seconds at a time: blindness under a second from its end fades
+ * the fog out, and a refresh that came late showed the seekers the house in
+ * flashes. Given again each look only lengthens it (the game keeps the longer
+ * of two); it comes off when they are let out (`releasedLines`).
+ */
+export const WAIT_MARGIN = 10;
+export function waitingLines(name: string, seconds: number): string[] {
+    const lasts = Math.max(1, Math.ceil(seconds)) + WAIT_MARGIN;
     return [
-        `effect give ${name} minecraft:blindness 3 0 true`,
-        `effect give ${name} minecraft:slowness 3 10 true`
+        `effect give ${name} minecraft:blindness ${lasts} 0 true`,
+        `effect give ${name} minecraft:slowness ${lasts} 10 true`
     ];
 }
 
@@ -1836,4 +1937,151 @@ export function unhurtLines(name: string): string[] {
 /** A hider cannot strike: only a seeker's blow ever finds anybody. */
 export function hiderLine(name: string): string {
     return `effect give ${name} minecraft:weakness 3 100 true`;
+}
+
+/** The tag on everybody the game gave an effect of its own (`EFFECTS`), so
+ *  only those are ever taken off again, and only from them. */
+export const FX_TAG = "pe_hs_fx";
+/** What the game gives besides the hits' effects: fire resistance, for anybody
+ *  to cross the manor's lava, and a hider's power-ups. */
+export const EFFECTS = ["fire_resistance", "invisibility", "speed"] as const;
+
+/** Anybody in a manor, hider or seeker: through its lava unhurt, a few
+ *  seconds at a time, so a seeker can look under it too. */
+export function fireproofLines(name: string): string[] {
+    return [`tag ${name} add ${FX_TAG}`, `effect give ${name} minecraft:fire_resistance 6 0 true`];
+}
+
+/** A power-up: invisible for ten seconds, or fast for fifteen. Particles off:
+ *  nothing gives a hider away. Never a jump boost or a pearl - either reaches
+ *  places a seeker cannot follow. */
+export type Power = "invisible" | "fast";
+export const POWERS: readonly Power[] = ["invisible", "fast"];
+export const POWER_SECONDS: Readonly<Record<Power, number>> = { invisible: 10, fast: 15 };
+
+export function powerLines(name: string, power: Power): string[] {
+    const effect = power === "invisible" ? "minecraft:invisibility" : "minecraft:speed";
+    return [
+        `tag ${name} add ${FX_TAG}`,
+        `effect give ${name} ${effect} ${POWER_SECONDS[power]} 0 true`
+    ];
+}
+
+/** The power-up a hider gets in round `round`, drawn from the run's id. */
+export function powerFor(seed: string, name: string, round: number): Power {
+    return POWERS[
+        Math.floor(seeded(`${seed}-power-${round}-${name.toLowerCase()}`)() * POWERS.length)
+    ]!;
+}
+
+// ------------------------------------------------------------------ the call
+
+/**
+ * Every `revealSeconds` once the seekers are out, each hider still hidden
+ * gives a call: a flute note and a few note particles at a point near them,
+ * never where they are - `REVEAL_NEAR` to `REVEAL_FAR` blocks off, level, drawn
+ * from the run's id, the hider and the round. A seeker hears roughly where to
+ * look, never the spot. None in the last `REVEAL_QUIET` seconds of the game.
+ */
+export const REVEAL_NEAR = 2;
+export const REVEAL_FAR = 5;
+export const REVEAL_QUIET = 15;
+export const REVEAL_SOUND = "minecraft:block.note_block.flute";
+
+/** Where a hider's call is heard from: a point `REVEAL_NEAR` to `REVEAL_FAR`
+ *  blocks from `at`, in whole blocks, at their height. */
+export function revealPoint(
+    seed: string,
+    name: string,
+    round: number,
+    at: { x: number; y: number; z: number }
+): { x: number; y: number; z: number } {
+    const random = seeded(`${seed}-call-${round}-${name.toLowerCase()}`);
+    const angle = random() * Math.PI * 2;
+    const reach = REVEAL_NEAR + random() * (REVEAL_FAR - REVEAL_NEAR);
+    // Rounded outwards, so a whole block never lands nearer than `REVEAL_NEAR`.
+    const away = (value: number) => (value < 0 ? Math.floor(value) : Math.ceil(value));
+    let dx = away(Math.cos(angle) * reach);
+    let dz = away(Math.sin(angle) * reach);
+    while (Math.hypot(dx, dz) > REVEAL_FAR) {
+        dx -= Math.sign(dx);
+        if (Math.hypot(dx, dz) > REVEAL_FAR) dz -= Math.sign(dz);
+    }
+    return { x: Math.floor(at.x) + dx, y: Math.floor(at.y), z: Math.floor(at.z) + dz };
+}
+
+/** The call itself, heard by everybody in the arena, at `point`. */
+export function revealLines(point: { x: number; y: number; z: number }, inArena: string): string[] {
+    const where = `${point.x + 0.5} ${point.y + 1} ${point.z + 0.5}`;
+    return [
+        `execute in minecraft:overworld run playsound ${REVEAL_SOUND} master @a[tag=${inArena}] ${where} 2 1.2`,
+        `execute in minecraft:overworld run particle minecraft:note ${where} 0.4 0.4 0.4 1 6`
+    ];
+}
+
+/** When the next call is due after `last` (or after the release), or null for
+ *  none: switched off, or too near the end. */
+export function nextReveal(
+    every: number,
+    releaseAt: number,
+    last: number | null,
+    endsAt: number
+): number | null {
+    if (every <= 0) return null;
+    const next = (last ?? releaseAt) + every * 1000;
+    return next <= endsAt - REVEAL_QUIET * 1000 ? next : null;
+}
+
+/** Everything the game gave one player taken off, and only that: for a hider
+ *  found, and for everybody at the end, on the server now or when they are. */
+export function effectsOff(name?: string): string[] {
+    const tagged = name ? `@a[name=${name},tag=${FX_TAG}]` : `@a[tag=${FX_TAG}]`;
+    return [
+        ...EFFECTS.map((effect) => `effect clear ${tagged} minecraft:${effect}`),
+        `tag ${tagged} remove ${FX_TAG}`
+    ];
+}
+
+// ------------------------------------------------------------------ the freeze potion
+
+/**
+ * Once a game, at a moment drawn from the run's id, `freezePotions` hiders
+ * still hidden are each handed a splash potion. Thrown, it does nothing of its
+ * own (a splash of water); the events data pack (`secret-panels.ts`) freezes
+ * every seeker it comes within `FREEZE_REACH` of for `freezeSeconds`: unable to
+ * walk or to strike. Nobody else - not the hider who threw it, not another
+ * hider - is touched. The potion is the run's kit, marked, so it is taken back
+ * at the end like any other, thrown or not.
+ */
+export const FREEZE_ITEM = "minecraft:splash_potion";
+/** Water in it: a splash potion that holds nothing is an "Uncraftable Potion". */
+export const FREEZE_EXTRAS = { potion: "minecraft:water" } as const;
+/** Where in the seeking the potions are handed out: between these fractions
+ *  of it, and never in the last `FREEZE_QUIET` seconds. */
+export const FREEZE_EARLIEST = 0.15;
+export const FREEZE_LATEST = 0.6;
+export const FREEZE_QUIET = 30;
+
+/** When the potions are handed out, or null when there is no time left for
+ *  one to be used. */
+export function freezeAt(seed: string, releaseAt: number, endsAt: number): number | null {
+    const span = endsAt - releaseAt;
+    const share = FREEZE_EARLIEST + seeded(`${seed}-freeze`)() * (FREEZE_LATEST - FREEZE_EARLIEST);
+    const at = Math.round(releaseAt + span * share);
+    return at <= endsAt - FREEZE_QUIET * 1000 ? at : null;
+}
+
+/** Which of `hiders` get one: `count` of them, drawn from the run's id. */
+export function freezeHolders(seed: string, hiders: readonly string[], count: number): string[] {
+    if (count <= 0) return [];
+    const order = [...hiders].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    return shuffled(order, seeded(`${seed}-freeze-holders`)).slice(0, count);
+}
+
+/** What arms the pack for this game's potions: a hit worth `seconds`. */
+export function freezeArmLines(seconds: number): string[] {
+    return [
+        `scoreboard objectives add ${panels.FROZEN} dummy`,
+        `scoreboard players set #len ${panels.FROZEN} ${Math.max(1, Math.round(seconds)) * 20}`
+    ];
 }

@@ -12,9 +12,16 @@
  *   compares it with itself, which counts every block in it that is not air -
  *   and only a count of nought is built on, with `fill ... keep` besides.
  * - No block the event did not place is removed. Taking it down is `fill ...
- *   air replace <block>` for each kind of block it used, inside its own box;
- *   and nobody can have put one of those there meanwhile, since everybody in
- *   it plays in adventure mode.
+ *   air replace <block>` for each kind of block it used - and what one of
+ *   them turns into by itself, grass gone to dirt - inside its own box; and
+ *   nobody can have put one of those there meanwhile, since everybody in it
+ *   plays in adventure mode. Then the box counted as air before it went up
+ *   (`proved`) is swept whole with a plain `fill ... air` and its dropped
+ *   items killed: whatever is in it came with the event - a block a player
+ *   put down, a mod's block. Never past that box, never with `destroy`, and
+ *   not at all for an arena with no proof written down. Once down, the box is
+ *   counted again: it was all air, so anything still in it is named on the
+ *   event's screen.
  * - None of anybody's own items is taken. What the event hands out carries a
  *   marker, and only items with the marker are cleared. What somebody drops
  *   while they are there is kept theirs - only they can pick it up, it does
@@ -24,7 +31,7 @@
  */
 
 import { text } from "../commands";
-import { fallProof } from "./stage";
+import { falls, fallProof, fallingGone, sweepLines } from "./stage";
 import { PLAYER_NAME } from "../catalog";
 import { stripFormatting } from "../../parse";
 import { GAMEMODES, type Arena, type Box, type Entrant, type Marker } from "../state";
@@ -134,24 +141,103 @@ export function fillKeep(box: Box, block: string): string {
 }
 
 /**
+ * What a block the arena placed turns into by itself while it stands: grass,
+ * mycelium and podzol with a solid block on top go to dirt over the game's
+ * random ticks - grass under a garden's tree trunk, say - dirt beside grass
+ * grows over, water open to the sky freezes in a cold place and ice by a light
+ * melts, and a cauldron open to the sky fills with rain or powder snow.
+ * Nobody placed that dirt, so no arena lists it, and a teardown that
+ * took only what it listed left it floating in the sky.
+ *
+ * Only what any arena's blocks do on their own is here; what a kind's own kit
+ * or mix makes - water meeting lava, a hoe's farmland - is in that kind's list.
+ */
+const DECAYS_TO: Readonly<Record<string, readonly string[]>> = {
+    "minecraft:grass_block": ["minecraft:dirt"],
+    "minecraft:mycelium": ["minecraft:dirt"],
+    "minecraft:podzol": ["minecraft:dirt"],
+    "minecraft:dirt": ["minecraft:grass_block"],
+    "minecraft:water": ["minecraft:ice"],
+    "minecraft:ice": ["minecraft:water"],
+    "minecraft:cauldron": ["minecraft:water_cauldron", "minecraft:powder_snow_cauldron"]
+};
+
+/** What falls on any arena in a cold place: a layer of snow on whatever is on
+ *  top. A fill does not tell what stands on a block it takes, so it would stay
+ *  in the air; it comes down first. The box was all air, so it is ours. */
+const SNOW = "minecraft:snow";
+
+/** The kinds an arena lists, each followed by what it may have turned into,
+ *  and the snow that fell on it first. Nothing for an arena that built nothing. */
+export function withDecayed(blocks: readonly string[]): string[] {
+    if (blocks.length === 0) return [];
+    return [...new Set([SNOW, ...blocks.flatMap((block) => [block, ...(DECAYS_TO[block] ?? [])])])];
+}
+
+/**
  * The arena taken down: every kind of block it used replaced with air, and
- * nothing else, inside its own box and nowhere else.
+ * nothing else, inside its own box and nowhere else - then, where the box it
+ * was built in was proved air first, that box swept whole (`stage.sweepLines`).
  *
  * A kind at a time over the whole box, in the order the arena lists them: a
  * flower, a ladder or a banner listed first comes down before what holds it
  * up. Taken the other way - every kind in the lowest slice, then the next -
  * the ground of one slice went first, and what stood on it in the slice over
  * it dropped as an item nobody owns.
+ *
+ * Except what falls (`stage.falls`): an anvil, a stalactite, a tower of
+ * scaffolding, sand or gravel goes before anything at all, the highest slice
+ * first, while everything under and over it still stands. Taken after its
+ * floor, it fell as a block, landed under the box and stayed in the world.
+ * Whatever fell anyway is taken once the rest is down - its kinds inside the
+ * box, and every falling block in it and just under it (`stage.fallingGone`) -
+ * only for an arena that placed one, so nobody else's is touched.
  */
 export function teardown(arena: Arena): string[] {
     const pieces = slices(arena.box);
-    return arena.blocks
-        .filter((block) => ITEM_ID.test(block))
-        .flatMap((block) =>
-            pieces.map(
-                (piece) => `${IN_OVERWORLD} fill ${region(piece)} minecraft:air replace ${block}`
-            )
-        );
+    const kinds = withDecayed(arena.blocks.filter((block) => ITEM_ID.test(block)));
+    const heavy = kinds.filter(falls);
+    const take = (piece: Box, block: string) =>
+        `${IN_OVERWORLD} fill ${region(piece)} minecraft:air replace ${block}`;
+    return [
+        ...[...pieces].reverse().flatMap((piece) => heavy.map((block) => take(piece, block))),
+        ...kinds
+            .filter((block) => !falls(block))
+            .flatMap((block) => pieces.map((piece) => take(piece, block))),
+        ...(arena.proved
+            ? sweepLines(arena.proved)
+            : heavy.flatMap((block) => pieces.map((piece) => take(piece, block)))),
+        ...(heavy.length > 0 ? [fallingGone(arena.box)] : []),
+        ...(arena.biome ? biomeLines(arena.biome.box, arena.biome.was, arena.biome.now) : [])
+    ];
+}
+
+/**
+ * A box's cells of one biome given another (`fillbiome`, 1.19.3): only those,
+ * so taking it back - the two the other way round - gives back exactly what
+ * was there. Ids only, as `ITEM_ID` reads them.
+ */
+export function biomeLines(box: Box, biome: string, replacing: string): string[] {
+    if (!ITEM_ID.test(biome) || !ITEM_ID.test(replacing)) return [];
+    return [`${IN_OVERWORLD} fillbiome ${region(box)} ${biome} replace ${replacing}`];
+}
+
+/**
+ * How many blocks are still in a box that was nothing but air before the arena
+ * went up: nought once it is down. Null when the game did not say - a chunk not
+ * loaded yet, a refusal - which is never taken for empty.
+ */
+export async function leftIn(
+    box: Box,
+    say: (line: string) => Promise<string>
+): Promise<number | null> {
+    let solid = 0;
+    for (const piece of slices(box)) {
+        const count = readCount(await say(solidCount(piece)));
+        if (typeof count !== "number") return null;
+        solid += count;
+    }
+    return solid;
 }
 
 /** Whether a fill could not reach its blocks, and has to be tried again. */
@@ -163,6 +249,7 @@ export function notLoaded(output: string): boolean {
 
 const ITEM_ID = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
 const MARK = "polaris_event:1b";
+const SILK_TOUCH = "minecraft:silk_touch";
 
 export interface KitExtras {
     /** Blocks it can be placed on in adventure mode. */
@@ -172,6 +259,18 @@ export interface KitExtras {
     /** Never wears out: a crown, a sword and shield, a tool the event hands out
      *  must last the event however much it is used. */
     readonly unbreakable?: boolean;
+    /** Mines at this speed whatever it may break, dropping it as the right tool
+     *  would. From 1.20.5, which has the tool component; ignored before. What it
+     *  may break is still only `breaks`. */
+    readonly miningSpeed?: number;
+    /** Breaks blocks whole, as silk touch does: glass, which drops nothing by
+     *  hand, and a sea lantern, which drops crystals, drop themselves. How the
+     *  component is spelled from 1.20.5: with `levels`, or as a plain map from
+     *  1.21.5. A tag before 1.20.5 whichever is given. */
+    readonly silkTouch?: "levels" | "map";
+    /** What a potion holds (`minecraft:water`): one without it is shown as an
+     *  "Uncraftable Potion". */
+    readonly potion?: string;
 }
 
 /** What every piece of kit that can wear out is given: it lasts the event. */
@@ -185,12 +284,23 @@ export function marked(id: string, marker: Marker, extras: KitExtras = {}): stri
         if (extras.placeOn) parts.push(`minecraft:can_place_on={blocks:${list(extras.placeOn)}}`);
         if (extras.breaks) parts.push(`minecraft:can_break={blocks:${list(extras.breaks)}}`);
         if (extras.unbreakable) parts.push("minecraft:unbreakable={}");
+        if (extras.silkTouch === "levels")
+            parts.push(`minecraft:enchantments={levels:{"${SILK_TOUCH}":1}}`);
+        if (extras.silkTouch === "map") parts.push(`minecraft:enchantments={"${SILK_TOUCH}":1}`);
+        if (extras.potion) parts.push(`minecraft:potion_contents={potion:"${extras.potion}"}`);
+        // A tag rather than the blocks again: the list twice outgrew one command.
+        if (extras.miningSpeed)
+            parts.push(
+                `minecraft:tool={default_mining_speed:${extras.miningSpeed.toFixed(1)}f,rules:[{blocks:"#minecraft:mineable/pickaxe",speed:${extras.miningSpeed.toFixed(1)}f,correct_for_drops:true}]}`
+            );
         return `${id}[${parts.join(",")}]`;
     }
     const parts = [MARK];
     if (extras.placeOn) parts.push(`CanPlaceOn:${list(extras.placeOn)}`);
     if (extras.breaks) parts.push(`CanDestroy:${list(extras.breaks)}`);
     if (extras.unbreakable) parts.push("Unbreakable:1b");
+    if (extras.silkTouch) parts.push(`Enchantments:[{id:"${SILK_TOUCH}",lvl:1s}]`);
+    if (extras.potion) parts.push(`Potion:"${extras.potion}"`);
     return `${id}{${parts.join(",")}}`;
 }
 
@@ -202,6 +312,18 @@ export function giveMarked(
     extras: KitExtras = {}
 ): string {
     return `give ${name} ${marked(id, marker, extras)} ${count}`;
+}
+
+/** One marked item, only to `name` while they carry none of it marked: what
+ *  follows a spelling their version may have refused. */
+export function giveMarkedUnlessHeld(
+    name: string,
+    id: string,
+    marker: Marker,
+    extras: KitExtras = {}
+): string {
+    const held = `{id:"${id}",${markedItem(marker).slice(1)}`;
+    return `give @a[name=${name},nbt=!{Inventory:[${held}]}] ${marked(id, marker, extras)} 1`;
 }
 
 /** A marked item put straight into one slot (`weapon.offhand`), from 1.17. Only
@@ -241,7 +363,7 @@ export function clearMarked(name: string, id: string, marker: Marker): string {
 }
 
 /** How a marked item reads in an item entity's `Item`. */
-function markedItem(marker: Marker): string {
+export function markedItem(marker: Marker): string {
     return marker === "components"
         ? `{components:{"minecraft:custom_data":{${MARK}}}}`
         : `{tag:{${MARK}}}`;
@@ -259,6 +381,27 @@ export function killMarkedDrops(box: Box, marker: Marker): string {
  */
 export function killBrokenDrops(box: Box, marker: Marker): string {
     return `execute in minecraft:overworld as @e[type=minecraft:item,${within(box)},nbt=!{Item:${markedItem(marker)}}] unless data entity @s Thrower run kill @s`;
+}
+
+/**
+ * What a block broken in the box let fall, made kit again: marked and placeable
+ * on `placeOn`, as it was handed out, so it stacks with the rest and is taken
+ * back with it. Never what somebody threw (it has a `Thrower`), and never an
+ * item the event summoned itself (it has a tag). `release`: picked up at once,
+ * for a drop the data pack held back until now (`acid-rain.FUNCTIONS`).
+ */
+export function reclaimBrokenDrops(
+    box: Box,
+    marker: Marker,
+    placeOn: readonly string[],
+    release = false
+): string {
+    const list = `[${placeOn.map((one) => `"${one}"`).join(",")}]`;
+    const item =
+        marker === "components"
+            ? `{components:{"minecraft:custom_data":{${MARK}},"minecraft:can_place_on":{blocks:${list}}}}`
+            : `{tag:{${MARK},CanPlaceOn:${list}}}`;
+    return `execute in minecraft:overworld as @e[type=minecraft:item,${within(box)},tag=,nbt=!{Item:${markedItem(marker)}}] unless data entity @s Thrower run data merge entity @s {Item:${item}${release ? ",PickupDelay:0s" : ""}}`;
 }
 
 /**
@@ -303,6 +446,31 @@ export function readUuids(output: string): Map<string, number[]> {
         found.set(match[1] as string, [match[2], match[3], match[4], match[5]].map(Number));
     }
     return found;
+}
+
+// ------------------------------------------------------------------ where they respawn
+
+/**
+ * Their own spawn point back, for an entrant brought in by a version that
+ * moved it into the arena with the game's `spawnpoint` (#521) and read the one
+ * they had first: put back in its own world or, where they had none of their
+ * own or it could not be read, the world's spawn - the game has no command
+ * that takes a player's spawn point away, and the console's own position,
+ * which `~ ~ ~` names, is the world spawn. Nothing for anybody else: an
+ * event no longer touches a spawn point (`in-server.respawnSet`).
+ *
+ * Put back by the command, a spawn point is a forced one: a bed works as it
+ * did while it stands, and sleeping in it or using an anchor again makes it
+ * the game's own once more.
+ */
+export function spawnBack(entrant: Entrant): string[] {
+    const spawn = entrant.spawn;
+    if (spawn === undefined) return [];
+    if (spawn === null || !DIMENSION.test(spawn.dimension))
+        return [`spawnpoint ${entrant.name} ~ ~ ~`];
+    return [
+        `execute in ${spawn.dimension} run spawnpoint ${entrant.name} ${spawn.x} ${spawn.y} ${spawn.z}`
+    ];
 }
 
 // ------------------------------------------------------------------ in and out
@@ -385,9 +553,13 @@ export function wentHome(output: string): boolean {
     return /teleported/i.test(plain) && !/no (player|entity) was found/i.test(plain);
 }
 
-/** Falling slowly for a moment past each look: nobody is hurt stepping off a roof. */
+/**
+ * Unhurt by a fall for a moment past each look: nobody is hurt stepping off a
+ * roof. Resistance V, never Slow Falling, which held a player in the air long
+ * enough for the server's floating check to kick them (`stage.fallProof`).
+ */
 export function floatDown(name: string): string {
-    return `effect give ${name} minecraft:slow_falling 3 0 true`;
+    return `effect give ${name} minecraft:resistance 3 4 true`;
 }
 
 /** Nobody goes hungry in an arena: fed for a moment past each look. */
